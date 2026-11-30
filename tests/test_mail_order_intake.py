@@ -32,6 +32,10 @@ class FakeMailClient:
 
 
 class MailOrderIntakeTests(unittest.TestCase):
+    def test_etsy_order_confirmation_subject_is_accepted(self):
+        subject = "Etsy Order confirmation for: $165.36 from: xbbgdqrm (4249976505)"
+        self.assertIsNotNone(qq_idleCopy.ORDER_PATTERN.search(subject))
+
     def test_listing_thumbnail_is_saved_in_product_information(self):
         html = (
             '<div><img src="https://cdn.example/item-a.jpg" alt="thumbnail">'

@@ -69,7 +69,8 @@ DEEPSEEK_TIMEOUT = int(os.getenv("DEEPSEEK_TIMEOUT", "60"))
 STATE_FILE = Path(__file__).with_name("qq_imap_state.json")
 PERSONALIZATION_RULES_FILE = Path(__file__).with_name("personalization_rules.json")
 ORDER_PATTERN = re.compile(
-    r"You made a sale|sale on Etsy|Congratulations on your Etsy order",
+    r"You made a sale|sale on Etsy|Congratulations on your Etsy order|"
+    r"Etsy\s+Order\s+confirmation\s+for\b",
     re.IGNORECASE,
 )
 
