@@ -26,6 +26,13 @@ TRANSIENT_MYSQL_ERROR_CODES = {
 _pools: dict[tuple[Any, ...], Any] = {}
 _pools_lock = Lock()
 
+# Etsy addresses and customer names can contain 4-byte Unicode characters
+# (for example emoji).  MySQL's ``utf8``/``utf8mb3`` character sets cannot
+# represent them, so every application connection must use utf8mb4.  Existing
+# tables are converted by the explicit migration in
+# ``scripts/migrate_mysql_utf8mb4.py``.
+APPLICATION_MYSQL_CHARSET = "utf8mb4"
+
 
 class Row(dict):
     """Dictionary row with optional numeric access for aggregate queries."""
@@ -191,13 +198,20 @@ def _mysql_config(target: str) -> dict[str, Any]:
     database = parsed.path.lstrip("/")
     if not database:
         raise ValueError("MySQL URL 必须包含数据库名称")
+    requested_charset = query.get("charset", [APPLICATION_MYSQL_CHARSET])[0].strip()
+    if requested_charset.lower().replace("-", "") != APPLICATION_MYSQL_CHARSET:
+        logger.warning(
+            "数据库连接 charset=%s 不支持完整 Unicode，已强制使用 %s",
+            requested_charset,
+            APPLICATION_MYSQL_CHARSET,
+        )
     return {
         "host": parsed.hostname or "127.0.0.1",
         "port": parsed.port or 3306,
         "user": unquote(parsed.username or "root"),
         "password": unquote(parsed.password or ""),
         "database": database,
-        "charset": query.get("charset", ["utf8mb4"])[0],
+        "charset": APPLICATION_MYSQL_CHARSET,
         "autocommit": False,
     }
 

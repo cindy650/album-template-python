@@ -11,6 +11,10 @@ class FontLayoutNotConfiguredError(RuntimeError):
     """The matched size template has no active font layout to render."""
 
 
+class TemplateSnapshotConflictError(RuntimeError):
+    """An order's template changed while automatic rendering was in progress."""
+
+
 class OrderTemplateResolver:
     """Resolve one order into the canonical template used by every renderer.
 
@@ -154,7 +158,7 @@ class OrderTemplateResolver:
         )
         return restored
 
-    def resolve(self, template: dict[str, Any], order: dict[str, Any]) -> dict[str, Any]:
+    def resolve(self, template: dict[str, Any], order: dict[str, Any], on_template_selected=None) -> dict[str, Any]:
         resolved = deepcopy(template)
         information = order.get("product_information") or order.get("商品信息") or {}
         if not isinstance(information, dict):
@@ -230,6 +234,12 @@ class OrderTemplateResolver:
             (item for item in layouts if isinstance(item, dict)),
             None,
         )
+        # Persist the selected template before external rule resolution or
+        # rendering. The caller controls whether this may update the order.
+        if on_template_selected is not None:
+            selected = deepcopy(resolved)
+            selected["_selected_font_layout"] = deepcopy(layout or {})
+            on_template_selected(selected)
         if layout is None:
             raise FontLayoutNotConfiguredError(
                 "命中的尺寸模板未配置字体布局，已跳过订单图片"
@@ -240,9 +250,7 @@ class OrderTemplateResolver:
             raise RuntimeError(
                 "模板包含自然语言图层规则，必须配置并调用 DeepSeek，不能使用模板示例文字回退"
             )
-        rule_layout_for_logging = self.font_layout_for_size_option(layout, selected_size)
-        failed_rule_element_ids = []
-        if resolver is not None and resolver.enabled:
+        if requires_deepseek and resolver is not None and resolver.enabled:
             try:
                 deepseek_result = resolver.resolve(
                     information,
@@ -272,33 +280,28 @@ class OrderTemplateResolver:
                     element_id for element_id in empty_ids
                     if element_id not in allowed_empty_ids
                 ]
-                if missing_ids or invalid_empty_ids:
-                    error_ids = missing_ids + invalid_empty_ids
-                    failed_rule_element_ids = list(error_ids)
-                    rule_error = RuntimeError(
-                        "DeepSeek 未返回全部自然语言图层文字：" + ", ".join(error_ids)
+                fallback_ids = missing_ids + invalid_empty_ids
+                if fallback_ids:
+                    print(
+                        "[模板解析] 规则未匹配到文字，保留图层原文字："
+                        + ", ".join(fallback_ids),
+                        flush=True,
                     )
-                    rule_error.rule_details = {
-                        element_id: next(
-                            (
-                                element.get("rule")
-                                or (element.get("content") or {}).get("rule")
-                                or element.get("rules")
-                                or {}
-                                for element in self._layout_objects(rule_layout_for_logging)
-                                if isinstance(element, dict)
-                                and str(element.get("id") or element.get("name") or "").strip()
-                                == element_id
-                            ),
-                            {},
-                        )
-                        for element_id in error_ids
-                    }
-                    raise rule_error
+                    for element in self._layout_objects(rule_layout):
+                        if not isinstance(element, dict):
+                            continue
+                        element_id = str(element.get("id") or element.get("name") or "").strip()
+                        if element_id in fallback_ids:
+                            rule = (element.get("rule") or (element.get("content") or {}).get("rule")
+                                    or element.get("rules") or {})
+                            print(f"[模板解析] 未匹配图层规则：{element_id}: "
+                                  + json.dumps(rule, ensure_ascii=False), flush=True)
                 values = {
                     element_id: returned_values[element_id]
                     for element_id in rule_ids
-                    if element_id not in allowed_empty_ids
+                    if element_id in returned_values
+                    and element_id not in allowed_empty_ids
+                    and element_id not in invalid_empty_ids
                 }
                 resolved["_deepseek_text_values"] = values
                 resolved["_empty_rule_element_ids"] = list(allowed_empty_ids)
@@ -328,31 +331,6 @@ class OrderTemplateResolver:
                         f"[模板解析] DeepSeek 规则失败：{type(exc).__name__}: {exc}",
                         flush=True,
                     )
-                    if failed_rule_element_ids:
-                        rule_details = []
-                        for element in self._layout_objects(rule_layout_for_logging):
-                            if not isinstance(element, dict):
-                                continue
-                            element_id = str(
-                                element.get("id") or element.get("name") or ""
-                            ).strip()
-                            if element_id not in failed_rule_element_ids:
-                                continue
-                            rule = (
-                                element.get("rule")
-                                or (element.get("content") or {}).get("rule")
-                                or element.get("rules")
-                            )
-                            rule_details.append(
-                                f"{element_id}: "
-                                f"{json.dumps(rule or {}, ensure_ascii=False)}"
-                            )
-                        if rule_details:
-                            print(
-                                "[模板解析] 异常图层规则："
-                                + "；".join(rule_details),
-                                flush=True,
-                            )
                     raise
                 print(
                     f"[模板解析] DeepSeek 非必需规则失败，继续本地渲染：{type(exc).__name__}: {exc}",

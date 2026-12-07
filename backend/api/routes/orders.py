@@ -48,6 +48,7 @@ async def list_order_statuses():
         "响应包含当前页 pages、每页数量 limit、总记录数 total 和总页数 total_pages。"
         "每条订单都会返回 status、status_text、status_button_text 和 "
         "wecom_preview_sent（示意图是否至少成功发送过一次企业微信）。"
+        "列表不会返回大体积 template_json；编辑订单时请按需调用订单模板 JSON 接口。"
     ),
     operation_id="查询订单列表",
 )
@@ -117,6 +118,26 @@ async def list_daily_statistics(
     except ValueError as exc:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return api_success(result, message="日统计查询成功")
+
+
+@router.get(
+    "/{order_id}/template-json",
+    summary="按需查询订单模板 JSON",
+    description=(
+        "订单列表不返回大体积 template_json；编辑订单时使用此接口按订单 ID 单独读取，"
+        "同时返回订单模板关联摘要。"
+    ),
+)
+async def get_order_template_json(
+    order_id: int = Path(gt=0, description="本地订单 ID"),
+):
+    result = await run_in_threadpool(order_repository.get_template_json, order_id)
+    if result is None:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail="订单不存在",
+        )
+    return api_success(result, message="订单模板 JSON 查询成功")
 
 
 @router.patch(

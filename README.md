@@ -15,7 +15,23 @@ Install dependencies:
 
 Start the backend:
 
-    python run_backend.py
+    python run_backend.py --env prod
+
+`prod` loads the existing `.env` and environment variables. Omitting `--env`
+also selects `prod`, preserving existing service startup commands.
+
+For the isolated Windows development clone:
+
+    python run_backend.py --env dev
+
+`dev` connects to `127.0.0.1:3307/dcjt_local_clone`, reading its password from
+`D:/mysql-album-3307/root-client.ini` (override with `--mysql-client-file`). It
+disables automatic mail polling, WeCom notifications and OSS uploads, and
+saves generated files beside the local MySQL client configuration. Start the
+local MySQL instance first with `D:/mysql-album-3307/start.ps1`.
+
+Use `--check` to verify the selected database without starting the HTTP server,
+or `--port 8001` to override the HTTP port. Keep the local credential file off Git.
 
 Mailbox polling is controlled by `AUTO_START_MAIL_LISTENER`. Use `false` for
 local development and `true` on the single deployed server responsible for
@@ -44,7 +60,9 @@ If BACKEND_API_TOKEN is empty, local API endpoints are open.
 - GET /api/v1/orders - 查询订单列表。支持分页及订单号、交易编号、店铺、
   店铺 ID、数值状态筛选；使用 `pages` 指定页码（从 `1` 开始），使用
   `limit` 指定每页数量。响应包含 `pages`、`limit`、`total`、`total_pages`，
-  每条订单返回 `status`、`status_text`、`status_button_text`。
+  每条订单返回基础订单字段、`status`、`status_text`、`status_button_text`；
+  为避免大图层 JSON 拖慢分页查询，列表不返回 `template_json`。
+- GET /api/v1/orders/{order_id}/template-json - 订单编辑时按需读取该订单的完整模板 JSON。
 - GET /api/v1/orders/statuses - 从独立状态表查询全部订单状态和按钮文案。
 - POST /api/v1/orders/status/advance - 使用订单 ID 和订单号校验订单，
   并将订单推进到下一状态。
@@ -184,7 +202,9 @@ data: {"type":"order.saved","msg":"新订单已入库", "data":{"source":"fronte
 ```
 
 `template_json` 必须是 JSON 对象，后端按原值保存。订单列表中的
-`template_json` 返回当前保存值；订单 ID 与订单号不匹配时返回 `404`。
+`template_json` 不再返回；订单编辑页应先调用
+`GET /api/v1/orders/{order_id}/template-json` 按需读取，保存接口仍使用订单号校验，
+订单 ID 与订单号不匹配时返回 `404`。
 
 ### 生产文件导出请求
 
@@ -212,6 +232,14 @@ ZIP 使用内存流发送，响应完成或客户端中断后后端会立即关�
 `POST /api/v1/orders/template-export/download` 保留为相同功能的兼容地址。
 
 ### PSD/图片模板识别
+
+当前图层编辑器导入 PSD 或 SVG 使用 **`POST /api/v1/template-imports/psd`**，
+以 `multipart/form-data` 提交 `file`，可选 `include_hidden`（SVG 无隐藏图层参数）。返回
+`data.layers`（含 workarea、可编辑文字、Base64 图片）、画布信息、字体列表和警告；
+只转换，不上传 OSS、不保存模板、不调用 AI。前端先加载 `data.fonts`，预览确认后
+调用现有模板/规格保存接口。详见 [PSD 图层导入接口](docs/PSD_IMPORT_API.md)。
+
+下面的 `/analyze` 是旧版识别草稿接口，输出结构与 `/psd` 不同。
 
 `POST /api/v1/template-imports/analyze` 使用 `multipart/form-data` 接收：
 
@@ -268,6 +296,8 @@ DeepSeek 只生成字段角色和绑定建议，不修改 PSD/OCR 得到的坐�
 切换 `spec.selected` 后，服务端会重新套用该方案的全部尺寸字段。
 
 ### 尺寸模板与字体布局
+
+规格规则单独同步使用 `POST /api/v1/size-templates/{template_id}/sync-layer-rules`，仅按唯一且类型一致的图层 ID 复制非空 `rules`，支持组合子图层，返回各规格成功数量和跳过明细。详见 [图层规则同步接口](docs/LAYER_RULES_SYNC_API.md)。
 
 `/api/v1/products` 是产品分类及关联维护接口。产品分类（例如婚礼签到册、牧师册）通过
 `product_shops` 关联多个店铺，通过 `product_names` 保存用于区分具体订单商品的商品名。

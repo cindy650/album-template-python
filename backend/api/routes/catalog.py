@@ -3,7 +3,9 @@ from __future__ import annotations
 from copy import deepcopy
 from pathlib import Path as FilePath
 from typing import Any, Callable
+import logging
 import tempfile
+from uuid import uuid4
 
 try:
     import pymysql
@@ -28,6 +30,7 @@ from backend.schemas import (
     ShopUpdate,
     SizeTemplateCreateV2,
     SizeTemplateUpdateV2,
+    SizeTemplateLayerRulesSync,
 )
 
 
@@ -35,6 +38,8 @@ router = APIRouter(tags=["店铺与模板"])
 
 FONT_SUFFIXES = {".ttf", ".otf", ".ttc", ".woff", ".woff2", ".fon"}
 MAX_FONT_BYTES = 50 * 1024 * 1024
+MAX_FONT_BATCH_FILES = 100
+logger = logging.getLogger(__name__)
 
 
 def payload_dict(payload: BaseModel):
@@ -111,10 +116,10 @@ async def repo_call(func: Callable[..., Any], *args):
             detail=str(exc),
         ) from exc
     except MYSQL_INTEGRITY_ERROR as exc:
-        if "products.name" in str(exc):
+        if "products.name" in str(exc) or "uq_products_shop_name" in str(exc):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="产品分类名称已存在，请使用 PATCH /api/v1/products/{product_id} 更新该分类及其 product_names 数组",
+                detail="当前店铺内已存在同名产品，请修改名称或编辑已有产品",
             ) from exc
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -196,18 +201,85 @@ async def get_shop(shop_id: int = Path(description="店铺 ID")):
     status_code=status.HTTP_201_CREATED,
     summary="上传字体",
     description=(
-        "上传字体文件到 OSS 的 font_repository 目录并创建字体库记录；"
-        "file_path 保存 OSS 地址，source 为空，metadata 为空对象。"
+        "使用 files 字段重复提交可一次上传最多 100 个字体，每个字体以完整文件名（含扩展名）作为名称。"
+        "批量返回 items、total、success_count、failed_count、errors；errors 含从 0 开始的 index、filename、message、status_code。"
+        "各文件独立处理，部分失败时返回 200 并保留成功记录。"
+        "兼容原 file 单文件字段及自定义名称，单文件调用仍返回单条记录。"
+        "文件保存至 OSS 的 font_repository 目录，file_path 保存 OSS 地址。"
     ),
+    responses={200: {"description": "批量上传含失败项，请检查 data.errors"}},
 )
 async def upload_font(
-    file: UploadFile = File(description="TTF、OTF、TTC、WOFF、WOFF2 或 FON 字体文件"),
+    file: UploadFile | None = File(default=None, description="兼容单文件上传"),
+    files: list[UploadFile] | None = File(default=None, description="批量字体文件，最多 100 个；名称取各文件名"),
     font_name: str | None = Form(default=None, description="字体名称；默认取文件名"),
     font_family: str | None = Form(default=None, description="字体族；默认与字体名称相同"),
     post_script_name: str | None = Form(default=None, description="PostScript 字体名称"),
     enabled: bool = Form(default=True, description="字体是否启用"),
 ):
-    filename = FilePath(file.filename or "").name.strip()
+    uploads = ([file] if file is not None else []) + (files or [])
+    try:
+        if file is not None and files:
+            raise HTTPException(status_code=400, detail="file 和 files 不能同时提交")
+        if not uploads:
+            raise HTTPException(status_code=400, detail="请选择字体文件")
+        if len(uploads) > MAX_FONT_BATCH_FILES:
+            raise HTTPException(status_code=400, detail="一次最多上传 100 个字体文件")
+        if file is not None:
+            result = await _upload_font_file(
+                file, font_name, font_family, post_script_name, enabled
+            )
+            return api_success(result, message="字体上传成功", status_code=201)
+
+        items = []
+        errors = []
+        for index, upload in enumerate(uploads):
+            try:
+                # Batch names and families belong to each individual file.
+                items.append(await _upload_font_file(upload, enabled=enabled))
+            except HTTPException as exc:
+                errors.append({
+                    "index": index,
+                    "filename": _font_upload_filename(upload),
+                    "message": str(exc.detail),
+                    "status_code": exc.status_code,
+                })
+            except Exception:
+                logger.exception("Font batch upload failed: %s", upload.filename)
+                errors.append({
+                    "index": index,
+                    "filename": _font_upload_filename(upload),
+                    "message": "字体上传失败，请稍后重试",
+                    "status_code": 500,
+                })
+        return api_success(
+            {
+                "items": items,
+                "total": len(uploads),
+                "success_count": len(items),
+                "failed_count": len(errors),
+                "errors": errors,
+            },
+            message=f"字体上传完成：成功 {len(items)} 个，失败 {len(errors)} 个",
+            status_code=200 if errors else 201,
+        )
+    finally:
+        for upload in uploads:
+            await upload.close()
+
+
+def _font_upload_filename(file: UploadFile) -> str:
+    return FilePath((file.filename or "").replace("\\", "/")).name.strip()
+
+
+async def _upload_font_file(
+    file: UploadFile,
+    font_name: str | None = None,
+    font_family: str | None = None,
+    post_script_name: str | None = None,
+    enabled: bool = True,
+):
+    filename = _font_upload_filename(file)
     suffix = FilePath(filename).suffix.lower()
     if not filename or suffix not in FONT_SUFFIXES:
         raise HTTPException(
@@ -242,7 +314,8 @@ async def upload_font(
         ) as temporary_file:
             temporary_file.write(content)
             temporary_path = FilePath(temporary_file.name)
-        object_key = f"font_repository/{filename}"
+        # A rejected duplicate must never overwrite an existing font in OSS.
+        object_key = f"font_repository/{uuid4().hex}/{filename}"
         uploaded = await run_in_threadpool(
             file_storage_service.upload_file,
             temporary_path,
@@ -273,7 +346,7 @@ async def upload_font(
         },
     )
     result["object_key"] = object_key
-    return api_success(result, message="字体上传成功", status_code=201)
+    return result
 
 
 @router.patch(
@@ -321,25 +394,25 @@ async def list_products(
     return api_success(result, message="产品分类查询成功")
 
 
-@router.post("/products", status_code=status.HTTP_201_CREATED, summary="创建产品分类", description="创建产品分类并关联 product_names 商品名、用于邮件自动匹配的 specifications、常用规格值及多个店铺；背脊模式通过 spine_width_mode 选择 range、formula 或 page_count_table；可同时提交三组产品安全距离。")
+@router.post("/products", status_code=status.HTTP_201_CREATED, summary="创建店铺产品", description="通过 shop_id 指定唯一所属店铺；不同店铺可以创建同名产品，属性独立保存。product_names、specifications、常用规格、背脊规则和安全距离只影响当前产品。")
 async def create_product(payload: ProductCreate):
     result = await repo_call(catalog_repository.create_product, payload_dict(payload))
     return api_success(result, message="产品分类创建成功", status_code=201)
 
 
-@router.get("/products/{product_id}", summary="查询产品分类详情", description="查询产品分类、关联店铺、商品名、常用规格值、背脊模式和尺寸模板。")
+@router.get("/products/{product_id}", summary="查询店铺产品详情", description="查询产品的唯一所属店铺 shop_id、属性、商品名、常用规格、背脊规则和尺寸模板。")
 async def get_product(product_id: int = Path(description="产品分类 ID")):
     result = await repo_call(catalog_repository.get_product, product_id)
     return api_success(result, message="产品分类查询成功")
 
 
-@router.patch("/products/{product_id}", summary="更新产品分类及其关联", description="更新产品分类名称、商品名、specifications、常用规格值、背脊模式、背脊公式或按页数分段规则、产品安全距离和店铺关联；常用规格值传空数组可清空，安全距离对象不传则保持原值。")
+@router.patch("/products/{product_id}", summary="更新店铺产品属性", description="只更新当前店铺产品的属性，不允许更换所属店铺。背脊模式可随时修改；page_count 和 page_count_options 独立于常用规格保存，未提交则保留；page_count=null 清空默认页数，page_count_options=[] 清空页数选项。")
 async def update_product(payload: ProductUpdate, product_id: int = Path(description="产品分类 ID")):
     result = await repo_call(catalog_repository.update_product, product_id, payload_dict(payload))
     return api_success(result, message="产品分类更新成功")
 
 
-@router.delete("/products/{product_id}", summary="删除产品分类", description="删除产品分类及其店铺、商品名关联。")
+@router.delete("/products/{product_id}", summary="删除店铺产品", description="删除当前店铺产品及其商品名、店铺关联；存在模板时拒绝删除。")
 async def delete_product(product_id: int = Path(description="产品分类 ID")):
     result = await repo_call(catalog_repository.delete_product, product_id)
     return api_success(result, message="产品分类删除成功")
@@ -423,6 +496,28 @@ async def update_size_template(
     )
     result = public_size_template_payload(result)
     return api_success(result, message="尺寸模板更新成功")
+
+
+@router.post(
+    "/size-templates/{template_id}/sync-layer-rules",
+    summary="同步规格图层规则",
+    description=(
+        "在同一尺寸模板内递归按唯一且类型一致的图层 ID 同步 rules，其他图层字段保持原值。"
+        "layer_rules 可提交刚填写的规则，同时仅保存来源图层的 rules；"
+        "省略时同步来源已保存的全部非空规则。空规则、缺失或重复 ID、类型不一致均跳过并返回明细。"
+    ),
+)
+async def sync_size_template_layer_rules(
+    payload: SizeTemplateLayerRulesSync,
+    template_id: int = Path(gt=0, description="尺寸模板 ID"),
+):
+    result = await repo_call(
+        catalog_repository.sync_size_template_layer_rules, template_id, payload_dict(payload),
+    )
+    return api_success(result, message=(
+        f"已同步 {result['synced_count']} 处图层规则，"
+        f"更新 {result['updated_count']} 处，跳过 {result['skipped_count']} 项"
+    ))
 
 
 @router.delete(

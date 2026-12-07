@@ -124,6 +124,7 @@ order_service = OrderService(
     order_print_image_generator=wecom_order_info_image_generator,
     production_artifact_service=template_export_service,
     catalog_repository=catalog_repository,
+    wecom_notifications_enabled=settings.wecom_notifications_enabled,
 )
 
 

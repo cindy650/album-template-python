@@ -3,6 +3,8 @@
 
   const fabric = global.fabric;
   if (!fabric) throw new Error('Fabric 7.4.0 未加载');
+  // Preserve tiny scales from Corel SVG viewBoxes in resolved JSON and SVG.
+  fabric.config.NUM_FRACTION_DIGITS = 12;
 
   const CANVAS_ROW_GAP = 0;
   const PIXELS_PER_UNIT = Object.freeze({
@@ -11,6 +13,7 @@
     mm: 96 / 25.4,
   });
 
+  installLinesSupport();
   installTextWordSpacingSupport();
 
   global.ImageMapHeadlessRenderer = Object.freeze({
@@ -52,85 +55,98 @@
       enableRetinaScaling: false,
       backgroundColor: options?.backgroundColor || workarea.backgroundColor || '#ffffff',
     });
-    canvas.setDimensions({ width: cropWidth, height: cropHeight });
+    let outputCanvas;
+    try {
+      canvas.setDimensions({ width: cropWidth, height: cropHeight });
 
-    const warnings = [];
-    let textOverflowBlocked = false;
-    await loadFonts(rawObjects, warnings);
-    const objectsToRender = [];
-    if (typeof workarea.src === 'string' && workarea.src) objectsToRender.push(workarea);
-    objectsToRender.push(...rawObjects.filter(item => String(item?.id || '').toLowerCase() !== 'workarea'));
+      const warnings = [];
+      let textOverflowBlocked = false;
+      await loadFonts(rawObjects, warnings);
+      const objectsToRender = [];
+      if (typeof workarea.src === 'string' && workarea.src) objectsToRender.push(workarea);
+      objectsToRender.push(...rawObjects.filter(item => String(item?.id || '').toLowerCase() !== 'workarea'));
 
-    for (const serialized of objectsToRender) {
-      const local = toWorkareaScene(serialized, bounds);
-      const object = await createObject(local, warnings);
-      if (!object) continue;
-      const fitResult = fitTextObjectToSafeRegion(
-        object,
-        serialized,
-        renderWorkarea,
-        bounds,
-        options,
-      );
-      warnings.push(...fitResult.warnings);
-      textOverflowBlocked = textOverflowBlocked || fitResult.blocked;
-      canvas.add(object);
-      object.setCoords?.();
-    }
-    if (textOverflowBlocked) {
-      canvas.dispose();
-      throw new Error(warnings.filter(item => item.includes('已阻止导出')).join('\n') || '存在文字图层超出安全区域，已阻止导出');
-    }
+      for (const serialized of objectsToRender) {
+        const local = toWorkareaScene(serialized, bounds);
+        const object = await createObject(local, warnings);
+        if (!object) continue;
+        const fitResult = fitTextObjectToSafeRegion(
+          object,
+          serialized,
+          renderWorkarea,
+          bounds,
+          options,
+        );
+        warnings.push(...fitResult.warnings);
+        textOverflowBlocked = textOverflowBlocked || fitResult.blocked;
+        canvas.add(object);
+        object.setCoords?.();
+      }
+      if (textOverflowBlocked) {
+        throw new Error(warnings.filter(item => item.includes('已阻止导出')).join('\n') || '存在文字图层超出安全区域，已阻止导出');
+      }
 
-    canvas.backgroundColor = options?.backgroundColor || workarea.backgroundColor || '#ffffff';
-    canvas.renderAll();
-    const outputCanvas = canvas.toCanvasElement(multiplier, {
-      left: 0,
-      top: 0,
-      width: cropWidth,
-      height: cropHeight,
-    });
-    const images = {};
-    if (formats.includes('jpg')) {
-      images.jpg = outputCanvas.toDataURL('image/jpeg', quality);
+      canvas.backgroundColor = options?.backgroundColor || workarea.backgroundColor || '#ffffff';
+      canvas.renderAll();
+      outputCanvas = canvas.toCanvasElement(multiplier, {
+        left: 0,
+        top: 0,
+        width: cropWidth,
+        height: cropHeight,
+      });
+      const images = {};
+      if (formats.includes('jpg')) {
+        images.jpg = outputCanvas.toDataURL('image/jpeg', quality);
+      }
+      if (formats.includes('png')) {
+        images.png = outputCanvas.toDataURL('image/png');
+      }
+      if (formats.includes('svg')) {
+        images.svg = buildSvg(canvas, workarea, bounds, rawObjects);
+      }
+      if (formats.includes('text-to-svg')) {
+        images.textToSvg = await buildTextToSvg(canvas, workarea, bounds, rawObjects, options);
+      }
+      const geometry = canvas.getObjects().map(object => ({
+        id: object.id ?? null,
+        type: object.type,
+        left: object.left,
+        top: object.top,
+        width: object.width,
+        height: object.height,
+        scaleX: object.scaleX,
+        scaleY: object.scaleY,
+      }));
+      return {
+        images,
+        // Return the cloned document after text fitting and alignment so callers
+        // can persist the exact fontSize values used to generate the files.
+        // The object passed in options.json is never mutated.
+        json: source,
+        width: outputCanvas.width,
+        height: outputCanvas.height,
+        cssWidth: cropWidth,
+        cssHeight: cropHeight,
+        dpi,
+        objectCount: canvas.getObjects().length,
+        geometry,
+        warnings,
+        fabricVersion: fabric.version,
+      };
+    } finally {
+      // The Python worker reuses this page. Every exit (including font/image
+      // loading, safe-area rejection and SVG conversion failures) must release
+      // the Fabric instance before the next request initializes the same DOM node.
+      try {
+        await canvas.dispose();
+      } finally {
+        // Release the high-DPI export bitmap even when export/disposal fails.
+        if (outputCanvas) {
+          outputCanvas.width = 0;
+          outputCanvas.height = 0;
+        }
+      }
     }
-    if (formats.includes('png')) {
-      images.png = outputCanvas.toDataURL('image/png');
-    }
-    if (formats.includes('svg')) {
-      images.svg = buildSvg(canvas, workarea, bounds, rawObjects);
-    }
-    if (formats.includes('text-to-svg')) {
-      images.textToSvg = await buildTextToSvg(canvas, workarea, bounds, rawObjects, options);
-    }
-    const geometry = canvas.getObjects().map(object => ({
-      id: object.id ?? null,
-      type: object.type,
-      left: object.left,
-      top: object.top,
-      width: object.width,
-      height: object.height,
-      scaleX: object.scaleX,
-      scaleY: object.scaleY,
-    }));
-    const result = {
-      images,
-      // Return the cloned document after text fitting and alignment so callers
-      // can persist the exact fontSize values used to generate the files.
-      // The object passed in options.json is never mutated.
-      json: source,
-      width: outputCanvas.width,
-      height: outputCanvas.height,
-      cssWidth: cropWidth,
-      cssHeight: cropHeight,
-      dpi,
-      objectCount: canvas.getObjects().length,
-      geometry,
-      warnings,
-      fabricVersion: fabric.version,
-    };
-    canvas.dispose();
-    return result;
   }
 
   function extractObjects(value) {
@@ -847,6 +863,94 @@
     }
   }
 
+  function installLinesSupport() {
+    // Mirror canvas/objects/Lines.ts in the editor. Register a real Fabric
+    // class so enlivenObjects can also restore lines inside groups/clip paths.
+    class Lines extends fabric.Rect {
+      static type = 'lines';
+      static cacheProperties = [
+        ...fabric.Rect.cacheProperties,
+        'lineThickness', 'lineSpacing', 'lineColor', 'lineCount',
+      ];
+
+      constructor(options = {}) {
+        super(without(options, ['type']));
+        this.superType = 'shape';
+        this.lineThickness = Math.max(0.1, Number(options.lineThickness) || 0.7);
+        this.lineSpacing = Math.max(0, Number(options.lineSpacing) || 12);
+        this.lineColor = String(options.lineColor || '#7f7f7f');
+        this.lineCount = Math.max(1, Math.round(Number(options.lineCount) || 3));
+        const scaleY = Number(this.scaleY || 1);
+        const requiredHeight = this.getRequiredHeight();
+        if (Number(this.height || 0) * scaleY < requiredHeight && scaleY > 0) {
+          this.set('height', requiredHeight / scaleY);
+        }
+      }
+
+      getRequiredHeight() {
+        const thickness = Math.max(0.1, Number(this.lineThickness) || 0.7);
+        const spacing = Math.max(0, Number(this.lineSpacing) || 0);
+        const count = Math.max(1, Math.round(Number(this.lineCount) || 1));
+        return thickness * count + spacing * (count - 1);
+      }
+
+      _render(context) {
+        const width = this.width || 0;
+        const height = this.height || 0;
+        const thickness = Math.max(0.1, Number(this.lineThickness) || 0.7);
+        const spacing = Math.max(0, Number(this.lineSpacing) || 0);
+        const count = Math.max(1, Math.round(Number(this.lineCount) || 1));
+        const startY = -(thickness * count + spacing * (count - 1)) / 2;
+        context.save();
+        context.beginPath();
+        context.rect(-width / 2, -height / 2, width, height);
+        context.clip();
+        context.fillStyle = this.lineColor || '#7f7f7f';
+        for (let index = 0; index < count; index += 1) {
+          context.fillRect(-width / 2, startY + index * (thickness + spacing), width, thickness);
+        }
+        context.restore();
+      }
+
+      _toSVG() {
+        // Rect's inherited SVG would paint one solid rectangle. Export the
+        // actual bars instead, clipped to the same local bounds as _render.
+        // Fabric supplies transforms, opacity, visibility and external clips.
+        const width = this.width || 0;
+        const height = this.height || 0;
+        const thickness = Math.max(0.1, Number(this.lineThickness) || 0.7);
+        const spacing = Math.max(0, Number(this.lineSpacing) || 0);
+        const count = Math.max(1, Math.round(Number(this.lineCount) || 1));
+        const startY = -(thickness * count + spacing * (count - 1)) / 2;
+        const color = new fabric.Color(this.lineColor || '#7f7f7f');
+        const markup = ['<g ', 'COMMON_PARTS', '>\n'];
+        for (let index = 0; index < count; index += 1) {
+          const top = startY + index * (thickness + spacing);
+          const clippedTop = Math.max(-height / 2, top);
+          const clippedBottom = Math.min(height / 2, top + thickness);
+          if (width <= 0 || clippedBottom <= clippedTop) continue;
+          markup.push(`<rect x="${-width / 2}" y="${clippedTop}" width="${width}" height="${clippedBottom - clippedTop}" fill="${color.toRgb()}" fill-opacity="${color.getAlpha()}" stroke="none" />\n`);
+        }
+        markup.push('</g>\n');
+        return markup;
+      }
+
+      toObject(propertiesToInclude = []) {
+        return super.toObject([
+          ...propertiesToInclude,
+          'superType', 'lineThickness', 'lineSpacing', 'lineColor', 'lineCount',
+        ]);
+      }
+
+      static fromObject(serialized, options) {
+        return this._fromObject(serialized, options);
+      }
+    }
+
+    fabric.classRegistry.setClass(Lines, 'lines');
+    fabric.classRegistry.setClass(Lines, 'Lines');
+  }
+
   function createNoWrapText(serialized) {
     const options = without(serialized, ['type', 'text', 'width', 'height']);
     // FabricText only breaks on explicit newline characters. Keeping left/top
@@ -970,6 +1074,11 @@
       if (!object || typeof object !== 'object') continue;
       callback(object);
       if (Array.isArray(object.objects)) visit(object.objects, callback);
+      if (object.styles && !Array.isArray(object.styles)) {
+        for (const line of Object.values(object.styles)) {
+          if (line && typeof line === 'object') visit(Object.values(line), callback);
+        }
+      }
     }
   }
 

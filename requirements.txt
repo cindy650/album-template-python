@@ -7,6 +7,7 @@ httpx>=0.28,<1
 python-multipart>=0.0.20,<1
 playwright==1.62.0
 Pillow>=11.3,<13
+psd-tools[composite]>=1.25,<1.26
 PhotoshopAPI==0.9.1
 PyX>=0.17,<0.18
 oss2>=2.19,<3

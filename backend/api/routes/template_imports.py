@@ -8,9 +8,40 @@ from starlette.concurrency import run_in_threadpool
 from backend.context import template_import_service
 from backend.responses import api_success
 from backend.schemas import TemplateFinalizeRequest, TemplateSaveRequest
+from backend.templates.psd_import import MAX_PSD_BYTES, ImportBusyError, convert_psd, convert_svg, match_fonts
 
 
 router = APIRouter(prefix="/template-imports", tags=["模板识别"])
+
+
+@router.post("/psd", summary="PSD 或 SVG 转为编辑器图层 JSON", description=(
+    "上传 PSD 或 SVG，返回 layers.objects（含 workarea）及 canvas/source/summary/warnings；"
+    "文字保留可编辑，图片返回 Base64 src。不保存模板、不上传 OSS、不调用 AI。"
+    "最多 32MB、4000 万像素、200 个图层；图层坐标统一为 96 DPI。"
+))
+async def import_psd_layers(
+    file: UploadFile = File(description="PSD 或 SVG 文件，最大 32MB"),
+    include_hidden: bool = Form(default=False, description="是否同时导入隐藏图层"),
+):
+    suffix = (file.filename or "").lower()
+    if not suffix.endswith((".psd", ".svg")):
+        raise HTTPException(status_code=400, detail="请上传 .psd 或 .svg 文件")
+    content = await file.read(MAX_PSD_BYTES + 1)
+    if len(content) > MAX_PSD_BYTES:
+        raise HTTPException(status_code=413, detail="PSD/SVG 文件不能超过 32MB")
+    try:
+        converter = convert_svg if suffix.endswith(".svg") else convert_psd
+        result = await run_in_threadpool(converter, content) if converter is convert_svg else await run_in_threadpool(convert_psd, content, include_hidden)
+    except ImportBusyError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=408, detail=str(exc)) from exc
+    from backend.context import catalog_repository
+    fonts = await run_in_threadpool(catalog_repository.list_fonts, 10000, 0, True, None)
+    result = match_fonts(result, fonts["items"])
+    return api_success(result, message="PSD/SVG 图层转换成功，请预览并处理 warnings 后保存")
 
 
 @router.post(

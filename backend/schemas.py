@@ -328,6 +328,9 @@ class ProductSpineWidthPageRules(BaseModel):
 class ProductCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    shop_id: int | None = Field(default=None, gt=0, description="所属店铺 ID；产品仅属于一个店铺")
+    page_count: int | None = Field(default=None, gt=0, description="产品默认页数，可独立于常用规格保存")
+    page_count_options: list[int] = Field(default_factory=list, description="产品共用页数选项，可为空数组")
     name: str = Field(min_length=1, description="产品分类名称，例如婚礼签到册")
     sku: str = Field(default="", description="产品 SKU，可选")
     product_identifiers: list[str] = Field(default_factory=list, description="产品标识标签数组")
@@ -402,7 +405,7 @@ class ProductCreate(BaseModel):
         ),
         description="封底安全距离，包含 top、right、bottom、left，单位固定为毫米",
     )
-    shop_ids: list[int] = Field(default_factory=list, description="关联店铺 ID，可关联多个店铺")
+    shop_ids: list[int] = Field(default_factory=list, description="单店铺数组；最多一个 ID，推荐提交 shop_id")
     use_safe_distance: bool = Field(default=True, description="是否使用安全距离")
     enabled: bool = Field(default=True, description="是否启用")
 
@@ -423,6 +426,9 @@ class ProductCreate(BaseModel):
 class ProductUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    shop_id: int | None = Field(default=None, gt=0, description="所属店铺 ID；编辑时不得更换店铺")
+    page_count: int | None = Field(default=None, gt=0, description="产品默认页数；不传保留，null 清空")
+    page_count_options: list[int] | None = Field(default=None, description="产品共用页数选项；不传保留，空数组清空")
     name: str | None = Field(default=None, min_length=1, description="产品分类名称")
     sku: str | None = Field(default=None, description="产品 SKU，可选")
     product_identifiers: list[str] | None = Field(default=None, description="产品标识标签数组")
@@ -487,7 +493,7 @@ class ProductUpdate(BaseModel):
         ),
         description="封底安全距离，包含 top、right、bottom、left，单位固定为毫米；不传则保持原值",
     )
-    shop_ids: list[int] | None = Field(default=None, description="关联店铺 ID 数组")
+    shop_ids: list[int] | None = Field(default=None, description="仅允许当前所属店铺，不允许多店铺共享")
     use_safe_distance: bool | None = Field(default=None, description="是否使用安全距离")
     enabled: bool | None = Field(default=None, description="是否启用")
 
@@ -678,6 +684,40 @@ class SizeTemplateOptionV2(BaseModel):
         default=None,
         description="该规格独立图层文档；可直接编辑，也可由字体布局同步复制",
     )
+
+
+class LayerRuleSyncItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=255, description="来源规格中已保存的图层 ID")
+    rules: str = Field(description="当前编辑的生成规则；空白规则跳过")
+
+
+class SizeTemplateLayerRulesSync(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_size_option_id: str = Field(min_length=1, max_length=255)
+    target_size_option_ids: list[str] = Field(min_length=1, max_length=500)
+    layer_rules: list[LayerRuleSyncItem] | None = Field(
+        default=None, min_length=1, max_length=1000,
+        description="可选：当前填写的规则，同时仅保存来源图层规则；省略则使用来源已保存的全部非空规则",
+    )
+
+    @model_validator(mode="after")
+    def validate_sync_selection(self):
+        if not self.source_size_option_id.strip() or any(
+            not item.strip() or len(item) > 255 for item in self.target_size_option_ids
+        ):
+            raise ValueError("规格 ID 不能为空或超过 255 个字符")
+        if len(set(self.target_size_option_ids)) != len(self.target_size_option_ids):
+            raise ValueError("目标规格不能重复")
+        if self.source_size_option_id in self.target_size_option_ids:
+            raise ValueError("目标规格不能包含来源规格")
+        if self.layer_rules is not None:
+            ids = [item.id for item in self.layer_rules]
+            if any(not item.strip() for item in ids):
+                raise ValueError("提交的图层 ID 不能为空")
+        return self
 
 
 class SizeTemplateCreateV2(BaseModel):

@@ -9,7 +9,7 @@ from backend.events import event_bus
 from backend.notifications import WeComRobotNotifier
 from backend.orders.repository import OrderRepository
 from backend.orders.statuses import PREVIEW_SENT_ORDER_STATUS
-from backend.templates.order_resolver import FontLayoutNotConfiguredError
+from backend.templates.order_resolver import FontLayoutNotConfiguredError, TemplateSnapshotConflictError
 
 
 DEEPSEEK_EMPTY_TEXT_ERROR = "DeepSeek 未返回全部自然语言图层文字"
@@ -26,10 +26,12 @@ class OrderService:
         wecom_robot_timeout_seconds: float = 10,
         order_print_image_generator=None,
         production_artifact_service=None,
+        wecom_notifications_enabled: bool = True,
     ):
         self.repository = repository
         self.template_image_generator = template_image_generator
         self.catalog_repository = catalog_repository
+        self.wecom_notifications_enabled = wecom_notifications_enabled
         self.wecom_robot_timeout_seconds = max(
             0.1,
             float(wecom_robot_timeout_seconds),
@@ -122,6 +124,7 @@ class OrderService:
             )
             return result
         if self.template_image_generator is not None:
+            snapshot_guard = {}
             try:
                 image_result = self._generate_template_image_once(
                     order,
@@ -129,6 +132,7 @@ class OrderService:
                     metadata or {},
                     uid,
                     attempt=1,
+                    snapshot_guard=snapshot_guard,
                 )
             except FontLayoutNotConfiguredError as exc:
                 result["template_image"] = {
@@ -150,6 +154,7 @@ class OrderService:
                 retry_scheduled = bool(
                     self.template_image_retry_attempts
                     and not requires_manual_intervention
+                    and not isinstance(exc, TemplateSnapshotConflictError)
                 )
                 result["template_image"] = {
                     "ok": False,
@@ -187,6 +192,7 @@ class OrderService:
                         result,
                         metadata or {},
                         uid,
+                        snapshot_guard,
                     )
             else:
                 result["template_image"] = image_result
@@ -395,6 +401,7 @@ class OrderService:
         metadata,
         uid,
         attempt: int,
+        snapshot_guard=None,
     ):
         image_result = self.template_image_generator.generate_for_order(
             order,
@@ -402,6 +409,7 @@ class OrderService:
             metadata=metadata,
             reuse_snapshot=False,
             upload_to_oss=False,
+            snapshot_guard=snapshot_guard,
         )
         if self._notifier_for_order(result.get("local_order")) is not None:
             image_result["wecom"] = self._notify_wecom(
@@ -563,6 +571,8 @@ class OrderService:
 
     def _notifier_for_order(self, saved_order):
         """Resolve the WeCom robot exclusively from the order's shop."""
+        if not self.wecom_notifications_enabled:
+            return None
         saved_order = saved_order or {}
         shop_id = saved_order.get("shop_id")
         if self.catalog_repository is None or shop_id is None:
@@ -620,16 +630,16 @@ class OrderService:
             },
         )
 
-    def _schedule_template_image_retry(self, order, result, metadata, uid):
+    def _schedule_template_image_retry(self, order, result, metadata, uid, snapshot_guard=None):
         thread = Thread(
             target=self._retry_template_image_generation,
-            args=(order, result, metadata, uid),
+            args=(order, result, metadata, uid, snapshot_guard),
             name=f"template-image-retry-{uid or 'unknown'}",
             daemon=True,
         )
         thread.start()
 
-    def _retry_template_image_generation(self, order, result, metadata, uid):
+    def _retry_template_image_generation(self, order, result, metadata, uid, snapshot_guard=None):
         for retry_index in range(1, self.template_image_retry_attempts + 1):
             if self.template_image_retry_delay_seconds:
                 time.sleep(self.template_image_retry_delay_seconds)
@@ -650,6 +660,7 @@ class OrderService:
                     metadata,
                     uid,
                     attempt=attempt,
+                    snapshot_guard=snapshot_guard,
                 )
                 return
             except Exception as exc:
@@ -658,6 +669,10 @@ class OrderService:
                     uid,
                     f"{type(exc).__name__}: {exc}",
                     attempt=attempt,
-                    retry_scheduled=retry_index
-                    < self.template_image_retry_attempts,
+                    retry_scheduled=(
+                        not isinstance(exc, TemplateSnapshotConflictError)
+                        and retry_index < self.template_image_retry_attempts
+                    ),
                 )
+                if isinstance(exc, TemplateSnapshotConflictError):
+                    return

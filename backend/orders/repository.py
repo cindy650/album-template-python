@@ -39,6 +39,45 @@ FIELD_LABELS = {
 }
 
 
+# The editable template snapshots can be tens of megabytes per order.  Keep
+# them out of paginated list queries; detail/template endpoints opt into the
+# full columns explicitly.
+ORDER_LIST_COLUMNS = (
+    "id",
+    "order_number",
+    "transaction_id",
+    "shop_id",
+    "size_template_id",
+    "shop",
+    "shop_name",
+    "product",
+    "product_information",
+    "payment_method",
+    "shipping_address",
+    "quantity",
+    "price",
+    "order_number_text",
+    "shop_text",
+    "shop_name_text",
+    "product_text",
+    "payment_method_text",
+    "shipping_address_text",
+    "transaction_id_text",
+    "quantity_text",
+    "price_text",
+    "size_template_id_text",
+    "product_information_text",
+    "status",
+    "source",
+    "uid",
+    "metadata_json",
+    "created_at",
+    "updated_at",
+    "order_group_id",
+    "wecom_preview_sent",
+)
+
+
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -140,7 +179,7 @@ class OrderRepository:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE(order_number, shop_id)
-                )
+                ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
                 """
             )
             group_columns = {row["name"] for row in table_columns(connection, "order_groups")}
@@ -260,7 +299,7 @@ class OrderRepository:
                     metadata_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
-                )
+                ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
                 """
             )
             connection.execute(
@@ -652,6 +691,64 @@ class OrderRepository:
         )
         return self.get(order_id)
 
+    def save_initial_template_resolution(
+        self,
+        order_id: int,
+        matched_template: dict[str, Any],
+        resolved_layers: dict[str, Any],
+    ) -> bool:
+        """Save an initial snapshot only while the order has no edited layers."""
+        template_id = matched_template.get("template_id")
+        if template_id is None:
+            return False
+        with self._lock, self.connect() as connection:
+            row = connection.execute(
+                "SELECT size_template_id, matched_template_json, resolved_layers_json "
+                "FROM orders WHERE id = ? FOR UPDATE",
+                (order_id,),
+            ).fetchone()
+            if row is None or str(row.get("size_template_id")) != str(template_id):
+                return False
+            existing_template = self._decode_json_object(row.get("matched_template_json"))
+            existing_layers = self._decode_json_object(row.get("resolved_layers_json"))
+            if existing_layers or existing_template.get("manual_selection"):
+                return False
+            connection.execute(
+                "UPDATE orders SET matched_template_json = ?, resolved_layers_json = ?, "
+                "updated_at = ? WHERE id = ? AND size_template_id = ?",
+                (json.dumps(matched_template, ensure_ascii=False),
+                 json.dumps(resolved_layers, ensure_ascii=False), utc_now(),
+                 order_id, template_id),
+            )
+            connection.commit()
+        return True
+
+    def save_template_resolution_if_unchanged(
+        self, order_id: int, expected_template: dict[str, Any],
+        expected_layers: dict[str, Any], matched_template: dict[str, Any],
+        resolved_layers: dict[str, Any],
+    ) -> bool:
+        """Do not overwrite a template edited after automation started."""
+        with self._lock, self.connect() as connection:
+            row = connection.execute(
+                "SELECT size_template_id, matched_template_json, resolved_layers_json "
+                "FROM orders WHERE id = ? FOR UPDATE", (order_id,),
+            ).fetchone()
+            if (row is None
+                or str(row.get("size_template_id")) != str(matched_template.get("template_id"))
+                or self._decode_json_object(row.get("matched_template_json")) != expected_template
+                or self._decode_json_object(row.get("resolved_layers_json")) != expected_layers):
+                return False
+            connection.execute(
+                "UPDATE orders SET matched_template_json = ?, resolved_layers_json = ?, "
+                "updated_at = ? WHERE id = ? AND size_template_id = ?",
+                (json.dumps(matched_template, ensure_ascii=False),
+                 json.dumps(resolved_layers, ensure_ascii=False), utc_now(),
+                 order_id, matched_template["template_id"]),
+            )
+            connection.commit()
+        return True
+
     def save_template_json(
         self,
         order_id: int,
@@ -943,7 +1040,7 @@ class OrderRepository:
                 metadata_json TEXT NOT NULL DEFAULT '{{}}',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
-            )
+            ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
             """
         )
         legacy_columns = {
@@ -1579,6 +1676,8 @@ class OrderRepository:
         shop_id = row_data.get("shop_id")
         group = group_metadata if isinstance(group_metadata, dict) else {}
         totals = group.get("订单总计") or group.get("totals") or {}
+        if not isinstance(totals, dict):
+            totals = {}
         email_sent_at = str(group.get("email_sent_at") or "").strip() or None
         customer_name = str(group.get("客户姓名") or "").strip() or None
         country = str(group.get("国家") or "").strip() or None
@@ -1590,17 +1689,22 @@ class OrderRepository:
                 (shop_id,),
             ).fetchone()
             settlement_currency = str((shop_row or {}).get("settlement_currency") or "CAD").upper()
+        subtotal_value = totals.get("subtotal")
+        # Etsy can label the merchandise subtotal as "Item total" instead.
+        # Keep an explicit subtotal (including zero) ahead of item_total.
+        if subtotal_value is None or (
+            isinstance(subtotal_value, str) and not subtotal_value.strip()
+        ):
+            subtotal_value = totals.get("item_total")
         currency_code, subtotal_amount = OrderRepository._money_value(
-            totals.get("subtotal") if isinstance(totals, dict) else None,
+            subtotal_value,
             target_currency=settlement_currency,
         )
         _, shipping_amount = OrderRepository._money_value(
-            totals.get("shipping") if isinstance(totals, dict) else None,
+            totals.get("shipping"),
             currency_code=currency_code,
             target_currency=settlement_currency,
         )
-        if not isinstance(totals, dict):
-            totals = {}
         existing = connection.execute(
             "SELECT id FROM order_groups WHERE order_number = ? AND (shop_id = ? OR (shop_id IS NULL AND ? IS NULL)) LIMIT 1",
             (order_number, shop_id, shop_id),
@@ -1754,15 +1858,16 @@ class OrderRepository:
             rows = connection.execute(
                 self._order_select(
                     f"{where_sql} ORDER BY CAST(orders.updated_at AS DATETIME) DESC, "
-                    "orders.id DESC LIMIT ? OFFSET ?"
+                    "orders.id DESC LIMIT ? OFFSET ?",
+                    include_template_json=False,
                 ),
                 [*params, limit, offset],
             ).fetchall()
         return {
-            # Expose the large editable template document only once as
-            # ``template_json``; ``resolved_layers_json`` remains the storage
-            # field used by the rendering pipeline.
-            "items": [self.row_to_dict(row) for row in rows],
+            "items": [
+                self.row_to_dict(row, include_template_json=False)
+                for row in rows
+            ],
             "total": total,
             "limit": limit,
             "pages": pages,
@@ -2215,6 +2320,34 @@ class OrderRepository:
             return None
         return self.row_to_dict(row)
 
+    def get_template_json(self, order_id: int):
+        """Return the large editable template snapshot on demand only."""
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id, order_number, shop_id, size_template_id,
+                       matched_template_json, resolved_layers_json
+                FROM orders
+                WHERE id = ?
+                LIMIT 1
+                """,
+                (order_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "order_id": row["id"],
+            "order_number": row["order_number"],
+            "shop_id": row["shop_id"],
+            "size_template_id": row["size_template_id"],
+            "matched_template": self._decode_json_object(
+                row.get("matched_template_json")
+            ),
+            "template_json": self._decode_json_object(
+                row.get("resolved_layers_json")
+            ),
+        }
+
     def get_by_id_and_order_number(self, order_id: int, order_number: str):
         normalized_order_number = str(order_number or "").strip()
         if not normalized_order_number:
@@ -2257,9 +2390,21 @@ class OrderRepository:
         return self.get(order_id)
 
     @staticmethod
-    def _order_select(suffix=""):
+    def _order_select(suffix="", include_template_json=True):
+        if include_template_json:
+            order_columns = (
+                *ORDER_LIST_COLUMNS[:31],
+                "matched_template_json",
+                "resolved_layers_json",
+                *ORDER_LIST_COLUMNS[31:],
+            )
+        else:
+            order_columns = ORDER_LIST_COLUMNS
+        selected_columns = ",\n                   ".join(
+            f"orders.{column}" for column in order_columns
+        )
         return f"""
-            SELECT orders.*,
+            SELECT {selected_columns},
                    order_statuses.status_text,
                    order_statuses.status_button_text,
                    order_groups.totals_json AS order_totals_json,
@@ -2277,13 +2422,13 @@ class OrderRepository:
         """
 
     @staticmethod
-    def row_to_dict(row):
+    def row_to_dict(row, include_template_json=True):
         data = dict(row)
         data["wecom_preview_sent"] = bool(data.get("wecom_preview_sent", 0))
         data["product_information"] = OrderRepository._decode_product_information(
             data["product_information"]
         )
-        data["matched_template"] = OrderRepository._decode_json_object(
+        matched_template = OrderRepository._decode_json_object(
             data.pop("matched_template_json", "{}")
         )
         resolved_layers = OrderRepository._decode_json_object(
@@ -2292,9 +2437,12 @@ class OrderRepository:
         data["order_totals"] = OrderRepository._decode_json_object(
             data.pop("order_totals_json", "{}")
         )
-        # ``template_json`` is the public editable name for the document. The
-        # database column remains ``resolved_layers_json`` for renderer use.
-        data["template_json"] = resolved_layers
+        if include_template_json:
+            data["matched_template"] = matched_template
+            # ``template_json`` is the public editable name for the document.
+            # The database column remains ``resolved_layers_json`` for renderer
+            # use. List callers intentionally omit this large value.
+            data["template_json"] = resolved_layers
         data["metadata"] = json.loads(data.pop("metadata_json") or "{}")
         return data
 

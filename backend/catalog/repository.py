@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from threading import Lock
 from typing import Any
 from uuid import uuid4
+from backend.catalog.layer_rules import apply_layer_rules, collect_layer_rules
 import json
 import re
 from backend.database import (
@@ -322,7 +323,7 @@ class CatalogRepository:
                     + ", ".join(missing_tables)
                 )
             required_columns = {
-                "products": {"specification_field", "template_marker", "product_identifiers_json"},
+                "products": {"shop_id", "page_count", "page_count_options_json", "specification_field", "template_marker", "product_identifiers_json"},
                 "size_templates": {"template_name", "selected_size_option_id"},
             }
             for table, columns in required_columns.items():
@@ -724,7 +725,10 @@ class CatalogRepository:
             """
             CREATE TABLE IF NOT EXISTS products (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE,
+                shop_id INTEGER NOT NULL REFERENCES shops(id),
+                page_count INTEGER NULL,
+                page_count_options_json LONGTEXT NULL,
+                name VARCHAR(255) NOT NULL,
                 sku TEXT NOT NULL DEFAULT '',
                 product_identifiers_json TEXT NOT NULL DEFAULT '[]',
                 template_marker TEXT NOT NULL DEFAULT '',
@@ -740,7 +744,8 @@ class CatalogRepository:
                 back_cover_safe_distance_json LONGTEXT NULL,
                 enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                UNIQUE(shop_id, name)
             )
             """
         )
@@ -1532,12 +1537,14 @@ class CatalogRepository:
             order_count = self._orders_count(connection, shop_id)
             if order_count:
                 raise ValueError("店铺已有订单，不能删除")
+            if connection.execute("SELECT id FROM products WHERE shop_id = ? LIMIT 1", (shop_id,)).fetchone():
+                raise ValueError("店铺下仍有产品，不能删除")
             connection.execute("DELETE FROM shops WHERE id = ?", (shop_id,))
             connection.commit()
         return {"deleted": True, "id": shop_id}
 
     # ------------------------------------------------------------------
-    # Product-first catalog API
+    # Shop-owned product catalog API
     # ------------------------------------------------------------------
     def create_text_generation_rule(self, payload: dict[str, Any]):
         name = compact_string(payload.get("name"))
@@ -1672,9 +1679,12 @@ class CatalogRepository:
         if spine_width_mode != "page_count_table":
             spine_width_page_rules = {}
         safe_distances = self._product_safe_distance_values(payload)
-        shop_ids = self._payload_int_list(payload.get("shop_ids") or payload.get("shops"))
+        shop_id = self._product_owner_from_payload(payload)
+        shop_ids = [shop_id]
+        product_pages = self._product_page_settings(payload)
         now = utc_now()
         with self._lock, self.connect() as connection:
+            self._require_shop(connection, shop_id)
             cursor = connection.execute(
                 """
                 INSERT INTO products (
@@ -1685,8 +1695,9 @@ class CatalogRepository:
                     spine_width_page_rules_json,
                     cover_safe_distance_json, spine_safe_distance_json,
                     back_cover_safe_distance_json,
-                    use_safe_distance, enabled, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    use_safe_distance, enabled, created_at, updated_at, shop_id,
+                    page_count, page_count_options_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name,
@@ -1708,6 +1719,9 @@ class CatalogRepository:
                     int(bool(payload.get("enabled", True))),
                     now,
                     now,
+                    shop_id,
+                    product_pages["page_count"],
+                    product_pages["page_count_options_json"],
                 ),
             )
             product_id = cursor.lastrowid
@@ -1721,7 +1735,7 @@ class CatalogRepository:
             where.append("p.name LIKE ?")
             params.append(f"%{search}%")
         if shop_id is not None:
-            where.append("EXISTS (SELECT 1 FROM product_shops psf WHERE psf.product_id = p.id AND psf.shop_id = ?)")
+            where.append("p.shop_id = ?")
             params.append(shop_id)
         where_sql = "WHERE " + " AND ".join(where) if where else ""
         with self.connect() as connection:
@@ -1745,6 +1759,8 @@ class CatalogRepository:
             existing = connection.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
             if existing is None:
                 raise LookupError("产品不存在")
+            self._product_owner_from_payload(payload, int(existing["shop_id"]))
+            product_pages = self._product_page_settings(payload, existing)
             name = compact_string(payload.get("name") or payload.get("product") or existing["name"])
             if not name:
                 raise ValueError("产品名称不能为空")
@@ -1884,6 +1900,8 @@ class CatalogRepository:
                     specifications_json = :specifications_json,
                     specification_field = :specification_field,
                     common_spec_values_json = :common_spec_values_json,
+                    page_count = :page_count,
+                    page_count_options_json = :page_count_options_json,
                     spine_width_mode = :spine_width_mode,
                     spine_width_formula_json = :spine_width_formula_json,
                     spine_width_page_rules_json = :spine_width_page_rules_json,
@@ -1895,7 +1913,7 @@ class CatalogRepository:
                     updated_at = :updated_at
                 WHERE id = :id
                 """,
-                {**updates, "id": product_id},
+                {**updates, **product_pages, "id": product_id},
             )
             connection.execute(
                 """
@@ -1916,8 +1934,46 @@ class CatalogRepository:
             row = connection.execute("SELECT id FROM products WHERE id = ?", (product_id,)).fetchone()
             if row is None:
                 raise LookupError("产品不存在")
+            # A product with templates cannot be deleted and leave orphaned records.
+            for table in ("size_templates", "font_layout_library", "inner_page_templates", "inner_page_font_layout_library"):
+                if connection.execute(f"SELECT id FROM {table} WHERE product_id = ? LIMIT 1", (product_id,)).fetchone():
+                    raise ValueError("产品下仍有模板，请先处理模板后再删除产品")
+            connection.execute("DELETE FROM product_names WHERE product_id = ?", (product_id,))
+            connection.execute("DELETE FROM product_shops WHERE product_id = ?", (product_id,))
             connection.execute("DELETE FROM products WHERE id = ?", (product_id,))
         return {"deleted": True, "id": product_id}
+
+    @staticmethod
+    def _product_page_settings(payload, existing=None):
+        existing = existing or {}
+        count = payload.get("page_count") if "page_count" in payload else existing.get("page_count")
+        options = (payload.get("page_count_options") or []) if "page_count_options" in payload else json_load(existing.get("page_count_options_json"), [])
+        if count is not None and (isinstance(count, bool) or int(count) != count or count <= 0):
+            raise ValueError("默认页数必须是正整数")
+        if not isinstance(options, list) or any(isinstance(n, bool) or not isinstance(n, int) or n <= 0 for n in options):
+            raise ValueError("页数选项必须是正整数数组")
+        return {"page_count": count, "page_count_options_json": json_dump(options)}
+
+    @staticmethod
+    def _product_owner_from_payload(payload, existing_shop_id=None):
+        provided = payload.get("shop_id")
+        legacy = payload.get("shop_ids", payload.get("shops"))
+        if provided is not None:
+            owner = int(provided)
+            if legacy and CatalogRepository._payload_int_list(legacy) != [owner]:
+                raise ValueError("产品只能属于一个店铺，shop_id 与 shop_ids 必须一致")
+        elif legacy is not None:
+            owners = CatalogRepository._payload_int_list(legacy)
+            if len(owners) != 1:
+                raise ValueError("产品只能属于一个店铺，请提交 shop_id")
+            owner = owners[0]
+        elif existing_shop_id is not None:
+            owner = existing_shop_id
+        else:
+            raise ValueError("shop_id 不能为空，产品必须归属于一个店铺")
+        if existing_shop_id is not None and owner != existing_shop_id:
+            raise ValueError("不能更换产品所属店铺，请在目标店铺新建产品")
+        return owner
 
     @staticmethod
     def _payload_int_list(value: Any):
@@ -1976,6 +2032,9 @@ class CatalogRepository:
 
     @staticmethod
     def _replace_product_relations(connection, product_id: int, names: list[str], shop_ids: list[int], now: str):
+        product = connection.execute("SELECT shop_id FROM products WHERE id = ?", (product_id,)).fetchone()
+        if product is None or shop_ids != [product["shop_id"]]:
+            raise ValueError("产品只能关联自己的所属店铺")
         for shop_id in shop_ids:
             if connection.execute("SELECT id FROM shops WHERE id = ?", (shop_id,)).fetchone() is None:
                 raise ValueError(f"店铺不存在: {shop_id}")
@@ -2001,6 +2060,7 @@ class CatalogRepository:
     @staticmethod
     def _product_row_to_dict(connection, row):
         data = dict(row)
+        data["page_count_options"] = json_load(data.pop("page_count_options_json", None), [])
         data["product_identifiers"] = normalize_string_list(json_load(data.pop("product_identifiers_json", "[]"), []))
         data["template_marker"] = compact_string(data.get("template_marker"))
         data["specifications"] = unique_preserve_order(
@@ -3890,6 +3950,8 @@ class CatalogRepository:
         layers = self._normalize_layers(payload.get("layers", {})); now = utc_now()
         with self._lock, self.connect() as c:
             self._require_shop(c, shop_id)
+            if product_id is not None and shop_id not in self._product_shop_ids(c, product_id):
+                raise ValueError("产品不属于该店铺")
             cur = c.execute("INSERT INTO inner_page_font_layout_library (shop_id, product_id, name, sort_key, preview_image_path, layers_json, created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", (shop_id, product_id, name, compact_string(payload.get("sort_key")), normalize_preview_url(payload.get("preview_image") or payload.get("preview_image_path")), json_dump(layers), now, now))
             template_id = cur.lastrowid
         return self.get_inner_page_font_layout_library_template(template_id)
@@ -3906,6 +3968,8 @@ class CatalogRepository:
             if key in payload: values[column] = json_dump(self._normalize_layers(payload[key])) if key == "layers" else (normalize_preview_url(payload[key]) if key == "preview_image" else payload[key])
         values["updated_at"] = utc_now()
         with self._lock, self.connect() as c:
+            if values["product_id"] is not None and values["shop_id"] not in self._product_shop_ids(c, values["product_id"]):
+                raise ValueError("产品不属于该店铺")
             c.execute("UPDATE inner_page_font_layout_library SET shop_id=%s, product_id=%s, name=%s, sort_key=%s, preview_image_path=%s, layers_json=%s, updated_at=%s WHERE id=%s", (values["shop_id"], values["product_id"], values["name"], values["sort_key"], values["preview_image_path"], values["layers_json"], values["updated_at"], template_id))
         return self.get_inner_page_font_layout_library_template(template_id)
 
@@ -3925,13 +3989,9 @@ class CatalogRepository:
         layout_product_id = layout_row.get("product_id")
         if layout_product_id is None:
             raise ValueError("字体布局模板尚未关联产品，不能同步尺寸规格")
-        if int(layout_row["shop_id"]) != int(size_template["shop_id"]):
-            raise ValueError("字体布局模板与尺寸模板不属于同一店铺")
-        if (
-            size_template.get("product_id") is None
-            or int(layout_product_id) != int(size_template["product_id"])
-        ):
-            raise ValueError("字体布局模板与尺寸模板不属于同一产品")
+        # Copying a layout does not change either template's shop or product.
+        # Allow reuse across shops and products, including reads
+        # and status queries after the independent option layers are saved.
         return connection.execute(
             "SELECT id, size_option_id, label, layers_json FROM size_template_options "
             "WHERE size_template_id = ? ORDER BY sort_order, id",
@@ -4243,6 +4303,74 @@ class CatalogRepository:
                 "当前尺寸模板正在使用其他字体布局；切换到本模板后将使用已同步规格"
             )
         return result
+
+    def sync_size_template_layer_rules(self, template_id: int, payload: dict[str, Any]):
+        source_id = payload["source_size_option_id"]
+        target_ids = payload["target_size_option_ids"]
+        if source_id in target_ids or len(set(target_ids)) != len(target_ids):
+            raise ValueError("目标规格不能重复或包含来源规格")
+        overrides = payload.get("layer_rules")
+        now = utc_now()
+        with self._lock, self.connect() as connection:
+            if connection.execute(
+                "SELECT id FROM size_templates WHERE id = ? FOR UPDATE", (template_id,),
+            ).fetchone() is None:
+                raise LookupError("尺寸模板不存在")
+            rows = connection.execute(
+                "SELECT id, size_option_id, layers_json FROM size_template_options "
+                "WHERE size_template_id = ? ORDER BY id FOR UPDATE", (template_id,),
+            ).fetchall()
+            options = {row["size_option_id"]: row for row in rows}
+            for option_id in [source_id, *target_ids]:
+                if option_id not in options:
+                    raise LookupError(f"当前尺寸模板下的规格不存在: {option_id}")
+
+            def document(row):
+                try:
+                    value = json.loads(row["layers_json"]) if row["layers_json"] else {}
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"规格图层数据无效: {row['size_option_id']}") from exc
+                if not isinstance(value, dict):
+                    raise ValueError(f"规格图层数据无效: {row['size_option_id']}")
+                return value
+
+            source = document(options[source_id])
+            rules, source_skipped = collect_layer_rules(source, overrides)
+            writes = []
+            source_saved_count = 0
+            if overrides is not None:
+                saved_source, source_result = apply_layer_rules(source, rules)
+                source_saved_count = source_result["updated_count"]
+                if source_saved_count:
+                    writes.append((options[source_id], saved_source))
+            results = []
+            for option_id in target_ids:
+                target, result = apply_layer_rules(document(options[option_id]), rules)
+                results.append({"size_option_id": option_id, **result})
+                if result["updated_count"]:
+                    writes.append((options[option_id], target))
+            # All validation and matching finish before the first write. Row locks
+            # protect unrelated edits committed before this operation reads them.
+            for row, layers in writes:
+                connection.execute(
+                    "UPDATE size_template_options SET layers_json = ?, updated_at = ? "
+                    "WHERE id = ? AND size_template_id = ?",
+                    (json_dump(layers), now, row["id"], template_id),
+                )
+            if writes:
+                connection.execute(
+                    "UPDATE size_templates SET updated_at = ? WHERE id = ?", (now, template_id),
+                )
+        return {
+            "size_template_id": template_id,
+            "source_size_option_id": source_id,
+            "source_saved_count": source_saved_count,
+            "source_skipped": source_skipped,
+            "synced_count": sum(item["synced_count"] for item in results),
+            "updated_count": sum(item["updated_count"] for item in results),
+            "skipped_count": len(source_skipped) + sum(len(item["skipped"]) for item in results),
+            "results": results,
+        }
 
     def sync_font_layout_size_options(
         self,

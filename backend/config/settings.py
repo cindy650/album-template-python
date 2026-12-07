@@ -29,6 +29,10 @@ class Settings:
         os.getenv("AUTO_START_MAIL_LISTENER", "false").strip().lower()
         in {"1", "true", "yes", "on"}
     )
+    wecom_notifications_enabled = (
+        os.getenv("WECOM_NOTIFICATIONS_ENABLED", "true").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
     cors_origins = [
         origin.strip()
         for origin in os.getenv(

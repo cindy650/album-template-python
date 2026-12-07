@@ -23,7 +23,7 @@ from backend.storage import (
     order_resource_filename,
 )
 from backend.templates.size_variants import apply_selected_size_variant, resolve_spine_width
-from backend.templates.order_resolver import OrderTemplateResolver
+from backend.templates.order_resolver import OrderTemplateResolver, TemplateSnapshotConflictError
 from backend.templates.rendering_rules import fabric_layer_geometry
 
 
@@ -256,6 +256,33 @@ class TemplateImageGenerator:
         saver(order_id, snapshot, layers)
         return layers
 
+    def _persist_initial_template_resolution(self, template, saved_order, snapshot_guard=None):
+        order_id = (saved_order or {}).get("id")
+        saver = getattr(self.order_repository, "save_initial_template_resolution", None)
+        if order_id is None or not callable(saver):
+            return None
+        selected_layout = template.get("_selected_font_layout")
+        if isinstance(selected_layout, dict) and selected_layout:
+            try:
+                template["_selected_font_layout"] = self._adapt_fabric_layout_to_spine_width(
+                    template, selected_layout
+                )
+            except Exception:
+                snapshot = self._template_snapshot_json(template)
+                layers = self._template_resolution_layers(template)
+                if saver(order_id, snapshot, layers) and snapshot_guard is not None:
+                    snapshot_guard["current"] = deepcopy((snapshot, layers))
+                raise
+        layers = self._template_resolution_layers(template)
+        snapshot = self._template_snapshot_json(template)
+        saved = saver(order_id, snapshot, layers)
+        if saved:
+            if snapshot_guard is not None:
+                snapshot_guard["current"] = deepcopy((snapshot, layers))
+            print(f"[订单] 已保存匹配模板的初始图层：订单ID={order_id}", flush=True)
+            return (snapshot, layers)
+        return False
+
     @staticmethod
     def _template_snapshot_json(resolved_template: dict[str, Any]) -> dict[str, Any]:
         """Return the compact size-template snapshot stored on an order."""
@@ -368,6 +395,7 @@ class TemplateImageGenerator:
         template_resolved: bool = False,
         reuse_snapshot: bool = True,
         upload_to_oss: bool = True,
+        snapshot_guard: dict[str, Any] | None = None,
     ):
         order_number = str(
             order.get("订单号")
@@ -401,6 +429,33 @@ class TemplateImageGenerator:
                 )
             render_order = self._order_context(order, saved_order)
             resolution_layers = None
+            initial_snapshot_saved = None
+            reused_snapshot = False
+
+            def persist_resolved_template(current_template):
+                nonlocal initial_snapshot_saved
+                layers = self._template_resolution_layers(current_template)
+                if initial_snapshot_saved is False:
+                    return layers
+                conditional_saver = getattr(
+                    self.order_repository, "save_template_resolution_if_unchanged", None
+                )
+                if isinstance(initial_snapshot_saved, tuple) and not callable(conditional_saver):
+                    raise RuntimeError("无法安全检查订单模板是否已修改")
+                if isinstance(initial_snapshot_saved, tuple) and callable(conditional_saver):
+                    snapshot = (
+                        deepcopy(initial_snapshot_saved[0]) if reused_snapshot
+                        else self._template_snapshot_json(current_template)
+                    )
+                    if conditional_saver(saved_order["id"], *initial_snapshot_saved, snapshot, layers):
+                        initial_snapshot_saved = deepcopy((snapshot, layers))
+                        if snapshot_guard is not None:
+                            snapshot_guard["current"] = deepcopy(initial_snapshot_saved)
+                    else:
+                        initial_snapshot_saved = False
+                        raise TemplateSnapshotConflictError("订单模板或图层已修改，停止自动产图")
+                    return layers
+                return self._persist_template_resolution(current_template, saved_order)
             if (
                 not template_resolved
                 and not template_was_provided
@@ -413,13 +468,35 @@ class TemplateImageGenerator:
                 if snapshot is not None:
                     template = snapshot
                     template_resolved = True
+                    reused_snapshot = True
+                    snapshot_layers = saved_order.get("template_json")
+                    if not isinstance(snapshot_layers, dict):
+                        snapshot_layers = saved_order.get("resolved_layers")
+                    if (saved_order.get("id") is not None and
+                        callable(getattr(self.order_repository, "save_template_resolution_if_unchanged", None))):
+                        initial_snapshot_saved = deepcopy((saved_order["matched_template"], snapshot_layers))
                     resolution_layers = self._template_resolution_layers(template)
                     print(
                         f"[模板解析] 复用订单快照：订单号={order_number}",
                         flush=True,
                     )
             if not template_resolved:
-                template = self._resolve_order_template(template, render_order)
+                def save_selected_template(selected):
+                    nonlocal initial_snapshot_saved
+                    previous = (snapshot_guard or {}).get("current")
+                    if previous is not None:
+                        initial_snapshot_saved = deepcopy(previous)
+                    else:
+                        initial_snapshot_saved = self._persist_initial_template_resolution(
+                            selected, saved_order, snapshot_guard
+                        )
+                    if initial_snapshot_saved is False:
+                        raise TemplateSnapshotConflictError("订单模板或图层已修改，停止自动产图")
+
+                template = self._resolve_order_template(
+                    template, render_order,
+                    on_template_selected=save_selected_template,
+                )
                 selected_layout = template.get("_selected_font_layout")
                 if isinstance(selected_layout, dict):
                     template["_selected_font_layout"] = self._adapt_fabric_layout_to_spine_width(
@@ -434,10 +511,17 @@ class TemplateImageGenerator:
                     order_number,
                 )
             resolution_layers = self._template_resolution_layers(template)
-            # Attach transiently for rendering, but persist only after the
-            # image has rendered successfully. Invalid/legacy layers must not
-            # be written back to the order snapshot.
-            self._attach_template_resolution(saved_order, template, resolution_layers or {})
+            # Keep the resolved snapshot even when a later render or file
+            # generation step fails. The initial guarded save above protects
+            # manually edited snapshots and supports failures during rules.
+            if not template_resolved and initial_snapshot_saved is not False:
+                resolution_layers = persist_resolved_template(template)
+            if reused_snapshot:
+                saved_order["resolved_layers"] = deepcopy(resolution_layers or {})
+                if "template_json" in saved_order:
+                    saved_order["template_json"] = deepcopy(resolution_layers or {})
+            else:
+                self._attach_template_resolution(saved_order, template, resolution_layers or {})
             if self.dpi <= 0:
                 raise RuntimeError(f"图片 DPI 必须大于 0，当前值：{self.dpi}")
 
@@ -471,9 +555,14 @@ class TemplateImageGenerator:
                 # to the canonical order snapshot used by later exports.
                 template["_selected_font_layout"] = deepcopy(rendered_layers)
                 resolution_layers = deepcopy(rendered_layers)
-            if not template_resolved or enriched_fonts or isinstance(rendered_layers, dict):
-                resolution_layers = self._persist_template_resolution(template, saved_order)
-                self._attach_template_resolution(saved_order, template, resolution_layers)
+            if (not template_resolved or enriched_fonts or isinstance(rendered_layers, dict)) and initial_snapshot_saved is not False:
+                resolution_layers = persist_resolved_template(template)
+                if reused_snapshot:
+                    saved_order["resolved_layers"] = deepcopy(resolution_layers)
+                    if "template_json" in saved_order:
+                        saved_order["template_json"] = deepcopy(resolution_layers)
+                else:
+                    self._attach_template_resolution(saved_order, template, resolution_layers)
             print(f"[图片] 正在写入：{path}", flush=True)
             image.save(
                 path,
@@ -652,8 +741,11 @@ class TemplateImageGenerator:
         self,
         template: dict[str, Any],
         order: dict[str, Any],
+        on_template_selected=None,
     ) -> dict[str, Any]:
-        return self.template_resolver.resolve(template, order)
+        return self.template_resolver.resolve(
+            template, order, on_template_selected=on_template_selected
+        )
 
     @staticmethod
     def _font_layout_for_size_option(

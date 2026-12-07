@@ -173,6 +173,34 @@ class SelectedFontLayoutTests(unittest.TestCase):
             "options": [{"id": 1, "layers": template["font_layout_templates"][0]}],
         }
 
+    def test_partial_rule_results_keep_unmatched_text_and_apply_other_values(self):
+        class DeepSeekStub:
+            enabled = True
+
+            def resolve(self, *_args, **_kwargs):
+                return {"text_values": {"matched": "客户名字"}}
+
+        layers = {"objects": [
+            {"id": "matched", "type": "IText", "text": "原名字", "rules": "取名字"},
+            {"id": "missing", "type": "IText", "text": "原地点", "rules": "取地点"},
+        ]}
+        template = {"size_spec": {"selected": "1", "options": [{"id": "1", "layers": layers}]}}
+        result = OrderTemplateResolver(DeepSeekStub()).resolve(template, {"商品信息": {}})
+        objects = result["_selected_font_layout"]["objects"]
+        self.assertEqual([item["text"] for item in objects], ["客户名字", "原地点"])
+
+    def test_no_rules_does_not_call_deepseek(self):
+        class DeepSeekStub:
+            enabled = True
+
+            def resolve(self, *_args, **_kwargs):
+                raise AssertionError("没有规则时不应调用 DeepSeek")
+
+        layers = {"objects": [{"id": "static", "type": "IText", "text": "固定文字"}]}
+        template = {"size_spec": {"selected": "1", "options": [{"id": "1", "layers": layers}]}}
+        result = OrderTemplateResolver(DeepSeekStub()).resolve(template, {"商品信息": {}})
+        self.assertEqual(result["_selected_font_layout"]["objects"][0]["text"], "固定文字")
+
     def test_empty_deepseek_text_removes_rule_layer_and_keeps_other_layers(self):
         class DeepSeekStub:
             enabled = True
@@ -244,7 +272,7 @@ class SelectedFontLayoutTests(unittest.TestCase):
             "Emmett",
         )
 
-    def test_empty_deepseek_text_without_clear_instruction_keeps_error(self):
+    def test_empty_deepseek_text_without_clear_instruction_keeps_original(self):
         class DeepSeekStub:
             enabled = True
 
@@ -275,19 +303,16 @@ class SelectedFontLayoutTests(unittest.TestCase):
         }
 
         self._use_selected_size_layers(template)
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "DeepSeek 未返回全部自然语言图层文字：name-layer",
-        ):
-            resolver.resolve(
-                template,
-                {
-                    "order_number": "test-order",
-                    "product_information": product_information("#1 and Gold"),
-                },
-            )
+        resolved = resolver.resolve(
+            template,
+            {
+                "order_number": "test-order",
+                "product_information": product_information("#1 and Gold"),
+            },
+        )
+        self.assertEqual(resolved["_selected_font_layout"]["objects"][0]["text"], "示例")
 
-    def test_missing_deepseek_text_keeps_error_even_when_rule_allows_empty(self):
+    def test_missing_deepseek_text_keeps_original_even_when_rule_allows_empty(self):
         class DeepSeekStub:
             enabled = True
 
@@ -318,17 +343,14 @@ class SelectedFontLayoutTests(unittest.TestCase):
         }
 
         self._use_selected_size_layers(template)
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "DeepSeek 未返回全部自然语言图层文字：location-layer",
-        ):
-            resolver.resolve(
-                template,
-                {
-                    "order_number": "test-order",
-                    "product_information": product_information("#1 and Gold"),
-                },
-            )
+        resolved = resolver.resolve(
+            template,
+            {
+                "order_number": "test-order",
+                "product_information": product_information("#1 and Gold"),
+            },
+        )
+        self.assertEqual(resolved["_selected_font_layout"]["objects"][0]["text"], "示例地点")
 
     def test_resolver_uses_the_size_templates_selected_layout_without_name_matching(self):
         resolver = OrderTemplateResolver()

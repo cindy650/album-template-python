@@ -7,6 +7,7 @@ from copy import deepcopy
 from functools import lru_cache
 import json
 import mimetypes
+import struct
 from pathlib import Path
 import sys
 import time
@@ -19,6 +20,60 @@ from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = (ROOT / "browser" / "runner.html").as_uri()
+
+
+def normalize_browser_font(content: bytes) -> bytes:
+    """Repair legacy cmap language IDs without changing glyphs or stored files."""
+    if len(content) < 12 or content[:4] not in (b'\x00\x01\x00\x00', b'OTTO', b'true'):
+        return content
+    u16 = lambda offset: struct.unpack_from('>H', content, offset)[0]
+    u32 = lambda offset: struct.unpack_from('>I', content, offset)[0]
+    count = u16(4)
+    if count > 4096 or 12 + count * 16 > len(content):
+        return content
+    tables = {}
+    for index in range(count):
+        record = 12 + index * 16
+        offset, length = u32(record + 8), u32(record + 12)
+        if offset + length > len(content):
+            return content
+        tables[content[record:record + 4]] = (record, offset, length)
+    if b'cmap' not in tables or b'head' not in tables or tables[b'head'][2] < 12:
+        return content
+    cmap_record, start, length = tables[b'cmap']
+    end = start + length
+    if start + 4 > end or start + 4 + u16(start + 2) * 8 > end:
+        return content
+    patches = []
+    for index in range(u16(start + 2)):
+        record = start + 4 + index * 8
+        if u16(record) == 1:  # Macintosh allows nonzero language IDs.
+            continue
+        sub = start + u32(record + 4)
+        if sub + 2 > end:
+            continue
+        fmt = u16(sub)
+        size = 2 if fmt in (0, 2, 4, 6) else 4 if fmt in (8, 10, 12, 13) else 0
+        offset = sub + (4 if size == 2 else 8)
+        if size and offset + size <= end and int.from_bytes(content[offset:offset + size], 'big'):
+            patches.append((offset, size))
+    if not patches:
+        return content
+    output = bytearray(content)
+    for offset, size in patches:
+        output[offset:offset + size] = bytes(size)
+
+    def checksum(offset, length):
+        value = bytes(output[offset:offset + length])
+        value += bytes(-len(value) % 4)
+        return sum(struct.unpack(f'>{len(value)//4}I', value)) & 0xffffffff
+
+    head_record, head_offset, head_length = tables[b'head']
+    struct.pack_into('>I', output, head_offset + 8, 0)
+    struct.pack_into('>I', output, cmap_record + 4, checksum(start, length))
+    struct.pack_into('>I', output, head_record + 4, checksum(head_offset, head_length))
+    struct.pack_into('>I', output, head_offset + 8, (0xb1b0afba - checksum(0, len(output))) & 0xffffffff)
+    return bytes(output)
 
 
 class ResourceLoader:
@@ -478,7 +533,14 @@ def embed_resources(
                 resource = resource.resolve()
                 content = resource.read_bytes()
                 mime = mimetypes.guess_type(resource.name)[0] or "application/octet-stream"
+            content = normalize_browser_font(content)
             item["fontDataUrl"] = f"data:{mime};base64,{base64.b64encode(content).decode('ascii')}"
+        # Character styles can reference fonts absent from the main text style.
+        styles = item.get("styles")
+        if isinstance(styles, dict):
+            for line in styles.values():
+                if isinstance(line, dict):
+                    embed_resources(list(line.values()), base_directory, resource_loader=resource_loader)
         if isinstance(item.get("objects"), list):
             embed_resources(
                 item["objects"],

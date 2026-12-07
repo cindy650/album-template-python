@@ -14,6 +14,15 @@ class FakeCatalogRepository:
 
 
 class ShopWeComRoutingTests(unittest.TestCase):
+    def test_disabled_notifications_skip_configured_shop_robot(self):
+        catalog = FakeCatalogRepository({1: "https://example.invalid/shop-1"})
+        service = OrderService(
+            object(), catalog_repository=catalog, wecom_notifications_enabled=False,
+        )
+
+        self.assertIsNone(service._notifier_for_order({"shop_id": 1}))
+        self.assertEqual(catalog.calls, [])
+
     def test_uses_robot_configured_for_order_shop(self):
         catalog = FakeCatalogRepository(
             {

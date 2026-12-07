@@ -35,4 +35,5 @@
 
 - 生产环境使用 `.env` 配置 MySQL、OSS、邮箱、企业微信和渲染相关参数，禁止提交敏感值。
 - 首次升级到当前版本时，先执行 `scripts/migrate_order_wecom_preview_sent.py`，再重启服务。
+- 订单地址需要支持 Emoji 等完整 Unicode。首次升级包含旧表时，在项目根目录执行 `python -m scripts.migrate_mysql_utf8mb4`，将 `orders` 和 `order_groups` 转为 `utf8mb4` 后再重启服务；应用启动不会自动修改字符集。
 - 服务器更新代码后需重启后端服务；日志和运行状态文件不属于源码提交内容。
