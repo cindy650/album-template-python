@@ -31,6 +31,7 @@ from backend.schemas import (
     SizeTemplateCreateV2,
     SizeTemplateUpdateV2,
     SizeTemplateLayerRulesSync,
+    SizeOptionLayersReplace,
 )
 
 
@@ -463,15 +464,21 @@ async def create_size_template(payload: SizeTemplateCreateV2):
     return api_success(result, message="尺寸模板创建成功", status_code=201)
 
 
+@router.get("/size-template-spec-choices", summary="按店铺产品查询模板及规格名称")
+async def list_spec_choices(shop_id: int = Query(gt=0), product_id: int = Query(gt=0)):
+    return api_success(await repo_call(catalog_repository.list_spec_choices, shop_id, product_id))
+
+
 @router.get(
     "/size-templates/{template_id}",
     summary="查询尺寸模板详情",
     description="根据尺寸模板 ID 查询尺寸数据、字体布局模板 ID 和摘要。",
 )
-async def get_size_template(template_id: int = Path(description="尺寸模板 ID")):
+async def get_size_template(template_id: int = Path(description="尺寸模板 ID"), size_option_id: str | None = None):
     result = await repo_call(
         catalog_repository.get_size_template_detail,
         template_id,
+        size_option_id,
     )
     result = public_size_template_payload(result)
     return api_success(result, message="尺寸模板查询成功")
@@ -496,6 +503,14 @@ async def update_size_template(
     )
     result = public_size_template_payload(result)
     return api_success(result, message="尺寸模板更新成功")
+
+
+@router.put("/size-templates/{template_id}/option-layers", summary="替换单个规格的图层")
+async def replace_size_option_layers(payload: SizeOptionLayersReplace, template_id: int = Path(gt=0)):
+    result = await repo_call(
+        catalog_repository.replace_size_option_layers, template_id, payload.size_option_id, payload.layers,
+    )
+    return api_success(result, message="规格图层已替换")
 
 
 @router.post(

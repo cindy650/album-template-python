@@ -258,6 +258,46 @@ class ImageMapHeadlessRenderer:
             )
             return output_path.read_bytes(), result
 
+    def export_bytes(
+        self,
+        layout: dict[str, Any] | list[dict[str, Any]],
+        *,
+        output_format: Literal["jpg", "png", "svg", "text-to-svg"],
+        dpi: float | None = None,
+        quality: float = 0.95,
+        background_color: str | None = None,
+        safe_distances: dict[str, Any] | None = None,
+        use_safe_distance: bool | None = False,
+    ) -> tuple[bytes, dict[str, Any]]:
+        raster_format: Literal["jpg", "png"] = "jpg" if output_format == "jpg" else "png"
+        include_svg = output_format == "svg"
+        include_text_to_svg = output_format == "text-to-svg"
+        with tempfile.TemporaryDirectory(prefix="image-map-export-") as directory:
+            output_path = Path(directory) / f"render.{raster_format}"
+            result = self.render(
+                output_path=output_path,
+                layout=layout,
+                output_format=raster_format,
+                dpi=dpi,
+                quality=quality,
+                background_color=background_color,
+                include_svg=include_svg,
+                include_text_to_svg=include_text_to_svg,
+                safe_distances=safe_distances,
+                use_safe_distance=use_safe_distance,
+            )
+            if output_format == "svg":
+                svg_text = str(result.get("svg") or "")
+                if not svg_text:
+                    raise RuntimeError("SVG 导出结果为空")
+                return svg_text.encode("utf-8"), result
+            if output_format == "text-to-svg":
+                svg_text = str(result.get("text_to_svg") or "")
+                if not svg_text:
+                    raise RuntimeError("转曲 SVG 导出结果为空")
+                return svg_text.encode("utf-8"), result
+            return output_path.read_bytes(), result
+
     def close(self) -> None:
         with self._close_lock:
             if self._closed:

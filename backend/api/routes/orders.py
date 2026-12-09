@@ -5,6 +5,7 @@ from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from backend.context import (
+    find_mail_product,
     order_repository,
     order_print_image_generator,
     order_service,
@@ -15,6 +16,7 @@ from backend.context import (
 from backend.responses import api_success
 from backend.templates.exporter import stream_and_close
 from backend.schemas import (
+    OrderAutoAssociateRequest,
     OrderData,
     OrderPrintImageRequest,
     OrderStatusAdvanceRequest,
@@ -298,6 +300,39 @@ async def associate_order_template(
             detail=str(exc),
         ) from exc
     return api_success(result, message="订单产品和规格模板关联成功")
+
+
+@router.post(
+    "/{order_id}/auto-associate",
+    summary="自动匹配订单产品和尺寸模板",
+    description=(
+        "对尚未关联模板或尚未生成模板 JSON 的新订单，重新执行产品/模板自动匹配"
+        "并生成初始模板 JSON（不会发送企业微信通知）。"
+    ),
+)
+async def auto_associate_order_template(
+    payload: OrderAutoAssociateRequest,
+    order_id: int = Path(gt=0, description="订单商品行 ID"),
+):
+    try:
+        result = await run_in_threadpool(
+            order_service.auto_associate_template,
+            order_id,
+            payload.order_number,
+            product_resolver=find_mail_product,
+        )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    message = "订单自动匹配模板成功" if result.get("matched") else (result.get("reason") or "未自动匹配到模板")
+    return api_success(result, message=message)
 
 
 @router.post(

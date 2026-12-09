@@ -250,6 +250,87 @@ class OrderService:
             print(f"[企业微信] 新订单摘要发送失败，不影响订单后续处理：{type(exc).__name__}: {exc}", flush=True)
             return {"ok": False, "status": "failed", "error": str(exc)}
 
+    def auto_associate_template(
+        self,
+        order_id: int,
+        order_number: str,
+        *,
+        product_resolver,
+    ):
+        """Try automatic product/template matching and generate initial template JSON."""
+        current_order = self.repository.get_by_id_and_order_number(
+            order_id,
+            order_number,
+        )
+        if current_order.get("status") != 0:
+            raise ValueError("只有新订单状态可以自动关联模板")
+
+        if not current_order.get("size_template_id"):
+            product_match = product_resolver(
+                current_order.get("shop") or "",
+                current_order.get("shop_name") or "",
+                current_order.get("product") or "",
+                current_order.get("product_information") or {},
+            )
+            matched_template_id = (
+                (product_match or {}).get("size_template_id")
+                if isinstance(product_match, dict)
+                else None
+            )
+            if not matched_template_id:
+                return {
+                    "matched": False,
+                    "order": current_order,
+                    "reason": "未自动匹配到尺寸模板，请手动选择",
+                }
+            current_order = self.repository.set_size_template_id(
+                order_id,
+                order_number,
+                int(matched_template_id),
+            )
+
+        existing_json = current_order.get("template_json")
+        if isinstance(existing_json, dict) and existing_json:
+            return {
+                "matched": True,
+                "order": current_order,
+            }
+
+        if self.template_image_generator is None:
+            return {
+                "matched": False,
+                "order": current_order,
+                "reason": "未配置订单预览图生成器",
+            }
+
+        order_payload = self.repository.order_payload(current_order["id"])
+        try:
+            self.template_image_generator.generate_for_order(
+                order_payload,
+                saved_order=current_order,
+                reuse_snapshot=False,
+                upload_to_oss=False,
+            )
+        except Exception as exc:
+            updated_order = self.repository.get_by_id_and_order_number(
+                order_id,
+                order_number,
+            )
+            return {
+                "matched": False,
+                "order": updated_order,
+                "reason": str(exc),
+            }
+
+        updated_order = self.repository.get_by_id_and_order_number(
+            order_id,
+            order_number,
+        )
+        return {
+            "matched": True,
+            "order": updated_order,
+        }
+
     def send_preview_images(self, order_id: int, order_number: str):
         current_order = self.repository.get_by_id_and_order_number(
             order_id,

@@ -1998,6 +1998,32 @@ class OrderRepository:
             connection.commit()
         return self.get(order_id)
 
+    def set_size_template_id(
+        self,
+        order_id: int,
+        order_number: str,
+        size_template_id: int,
+    ):
+        """Persist an automatically matched size_template_id onto a new order."""
+        normalized_order_number = str(order_number or "").strip()
+        if not normalized_order_number:
+            raise ValueError("订单号不能为空")
+        with self._lock, self.connect() as connection:
+            order = connection.execute(
+                "SELECT id, status FROM orders WHERE id = ? AND order_number = ? LIMIT 1",
+                (order_id, normalized_order_number),
+            ).fetchone()
+            if order is None:
+                raise LookupError("订单 ID 与订单号不匹配，未找到对应订单")
+            if self._validate_status(order["status"]) != DEFAULT_ORDER_STATUS:
+                raise ValueError("只有新订单状态（0）可以自动关联模板")
+            connection.execute(
+                "UPDATE orders SET size_template_id = ?, updated_at = ? WHERE id = ?",
+                (int(size_template_id), utc_now(), order_id),
+            )
+            connection.commit()
+        return self.get(order_id)
+
     def associate_template_selection(
         self,
         order_id: int,

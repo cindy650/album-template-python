@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import math
 import re
 from typing import Any
 
@@ -389,6 +390,37 @@ class OrderTemplateResolver:
     ) -> None:
         if not isinstance(option, dict) or page_count is None:
             return
+        OrderTemplateResolver._apply_default_spine_width(template, option, page_count)
+        layers = option.get("layers")
+        if not isinstance(layers, dict):
+            return
+        workarea = next((item for item in layers.get("objects") or []
+                         if isinstance(item, dict) and item.get("id") == "workarea"), {})
+        overrides = workarea.get("spineOverridesMm")
+        entry = overrides.get(f"{page_count:g}") if isinstance(overrides, dict) else None
+        if not isinstance(entry, dict):
+            return
+        unit = option.get("size_unit") or template.get("display_unit") or "in"
+        mm_per_unit = {"mm": 1, "cm": 10, "in": 25.4}.get(unit)
+        if mm_per_unit is None:
+            return
+        applied = {}
+        for field, key in (("spine_width", "spineWidth"), ("spine_bleed", "spineBleed")):
+            value = entry.get(key)
+            if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+                applied[field] = round(value / mm_per_unit, 4)
+        if applied:
+            option.update(applied)
+            if "spine_width" in applied:
+                option["spine_width_mode"] = "fixed"
+            template["spine_width_resolution"] = {
+                **(template.get("spine_width_resolution") or {}),
+                "page_count": page_count, "target_unit": unit, **applied,
+                "manual_fields": list(applied),
+            }
+
+    @staticmethod
+    def _apply_default_spine_width(template: dict[str, Any], option: dict[str, Any], page_count: float) -> None:
         from backend.templates.size_variants import (
             resolve_product_spine_width_formula,
             resolve_product_spine_width_page_table,
@@ -725,14 +757,18 @@ class OrderTemplateResolver:
                 and not cls._size_option_has_values(option)
             ):
                 continue
-            alias_text = " ".join(
+            aliases = [
                 str(value or "")
                 for value in (option.get("id"), option.get("value"), option.get("label"))
-            )
-            normalized_alias = cls._normalize_size_text(alias_text)
-            if normalized_alias and normalized_alias in source_normalized:
+                if str(value or "").strip()
+            ]
+            if any(
+                (normalized := cls._normalize_size_text(alias))
+                and normalized in source_normalized
+                for alias in aliases
+            ):
                 return option
-            option_pairs = cls._size_pairs(alias_text)
+            option_pairs = cls._size_pairs(" ".join(aliases))
             if option_pairs and any(pair in source_pairs for pair in option_pairs):
                 return option
         return None

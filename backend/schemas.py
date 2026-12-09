@@ -170,6 +170,12 @@ class OrderTemplateAssociationRequest(BaseModel):
     )
 
 
+class OrderAutoAssociateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_number: str = Field(min_length=1, description="订单号")
+
+
 class OrderTemplateExportRequest(OrderPrintImageRequest):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
     file_format: Literal["psd", "eps", "svg", "jpg", "png"] | None = Field(
@@ -224,6 +230,46 @@ class ImageMapRenderRequest(BaseModel):
     background_color: str | None = Field(
         default=None,
         description="可选画布背景色；未传时使用 workarea 的背景色",
+    )
+
+
+class ImageMapExportRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    document: dict[str, Any] | list[dict[str, Any]] = Field(
+        alias="json",
+        description=(
+            "image-map-editor 导出的完整 Fabric JSON；支持对象数组、objects 或 layers.objects 结构"
+        ),
+    )
+    file_format: Literal["jpg", "png", "svg", "text-to-svg"] = Field(
+        default="text-to-svg",
+        alias="format",
+        description="导出格式：jpg、png、svg 或 text-to-svg（同源矢量转曲 SVG）",
+    )
+    dpi: float = Field(
+        default=300,
+        ge=1,
+        le=1200,
+        description="输出分辨率，单位为 DPI，默认 300",
+    )
+    quality: float = Field(
+        default=0.95,
+        ge=0,
+        le=1,
+        description="JPG 压缩质量，取值范围 0 到 1",
+    )
+    background_color: str | None = Field(
+        default=None,
+        description="可选画布背景色；未传时使用 workarea 的背景色",
+    )
+    use_safe_distance: bool | None = Field(
+        default=False,
+        description="编辑器导出默认关闭安全区自动缩字号，严格按画布现状输出",
+    )
+    safe_distances: dict[str, Any] | None = Field(
+        default=None,
+        description="可选产品安全距离配置",
     )
 
 
@@ -405,6 +451,7 @@ class ProductCreate(BaseModel):
         ),
         description="封底安全距离，包含 top、right、bottom、left，单位固定为毫米",
     )
+    font_ids: list[int] = Field(default_factory=list, description="绑定的字体库字体 ID 列表")
     shop_ids: list[int] = Field(default_factory=list, description="单店铺数组；最多一个 ID，推荐提交 shop_id")
     use_safe_distance: bool = Field(default=True, description="是否使用安全距离")
     enabled: bool = Field(default=True, description="是否启用")
@@ -495,6 +542,7 @@ class ProductUpdate(BaseModel):
     )
     shop_ids: list[int] | None = Field(default=None, description="仅允许当前所属店铺，不允许多店铺共享")
     use_safe_distance: bool | None = Field(default=None, description="是否使用安全距离")
+    font_ids: list[int] | None = Field(default=None, description="绑定的字体库字体 ID 列表；传入时替换，传空数组清空")
     enabled: bool | None = Field(default=None, description="是否启用")
 
     @field_validator("product_names", mode="before")
@@ -684,6 +732,21 @@ class SizeTemplateOptionV2(BaseModel):
         default=None,
         description="该规格独立图层文档；可直接编辑，也可由字体布局同步复制",
     )
+
+
+class SizeOptionLayersReplace(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    size_option_id: str = Field(min_length=1, max_length=255)
+    layers: dict[str, Any]
+
+    @field_validator("layers")
+    @classmethod
+    def validate_layer_document(cls, value):
+        objects = value.get("objects")
+        if not isinstance(objects, list) or any(not isinstance(obj, dict) for obj in objects):
+            raise ValueError("layers.objects 必须是图层对象数组")
+        return value
 
 
 class LayerRuleSyncItem(BaseModel):

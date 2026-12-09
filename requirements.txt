@@ -6,6 +6,7 @@ imapclient>=3.0,<4
 httpx>=0.28,<1
 python-multipart>=0.0.20,<1
 playwright==1.62.0
+PyMuPDF>=1.25,<1.26
 Pillow>=11.3,<13
 psd-tools[composite]>=1.25,<1.26
 PhotoshopAPI==0.9.1

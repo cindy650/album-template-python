@@ -12229,16 +12229,50 @@ var ImageMapEditorSvgExportBundle = (() => {
       if (element.localName === "g") flatten(element);
     });
   };
+  var parseInlineStyleMap = (styleText) => {
+    const map = /* @__PURE__ */ new Map();
+    for (const rule of String(styleText || "").split(";")) {
+      const trimmed = rule.trim();
+      if (!trimmed) continue;
+      const sep = trimmed.indexOf(":");
+      if (sep <= 0) continue;
+      map.set(trimmed.slice(0, sep).trim().toLowerCase(), trimmed.slice(sep + 1).trim());
+    }
+    return map;
+  };
+  var serializeInlineStyleMap = (map) => Array.from(map.entries()).filter(([, value]) => String(value || "").trim() !== "").map(([prop, value]) => `${prop}:${value}`).join(";");
   var splitFabricTextLines = (document2, root) => {
     Array.from(root.querySelectorAll("text")).forEach((textElement) => {
       const tspans = Array.from(textElement.children).filter((child) => child.localName === "tspan");
       if (tspans.length < 2 || !textElement.parentElement) return;
+      const parentStyleMap = parseInlineStyleMap(textElement.getAttribute("style"));
       tspans.forEach((tspan) => {
         const glyph = document2.createElementNS(SVG_NAMESPACE, "text");
         Array.from(textElement.attributes).forEach((attribute) => {
-          if (!["id", "data-name", "transform"].includes(attribute.name)) glyph.setAttribute(attribute.name, attribute.value);
+          if (!["id", "data-name", "style"].includes(attribute.name)) glyph.setAttribute(attribute.name, attribute.value);
         });
-        ["x", "y", "dx", "dy"].forEach((attribute) => {
+        const mergedStyle = new Map(parentStyleMap);
+        for (const [prop, val] of parseInlineStyleMap(tspan.getAttribute("style")).entries()) {
+          mergedStyle.set(prop, val);
+        }
+        const serializedStyle = serializeInlineStyleMap(mergedStyle);
+        if (serializedStyle) glyph.setAttribute("style", serializedStyle);
+        [
+          "x",
+          "y",
+          "dx",
+          "dy",
+          "font-family",
+          "font-size",
+          "font-weight",
+          "font-style",
+          "fill",
+          "fill-opacity",
+          "stroke",
+          "stroke-width",
+          "letter-spacing",
+          "xml:space"
+        ].forEach((attribute) => {
           const value = tspan.getAttribute(attribute);
           if (value !== null) glyph.setAttribute(attribute, value);
         });
@@ -12377,17 +12411,98 @@ var ImageMapEditorSvgExportBundle = (() => {
     const value = Number.parseFloat(element.getAttribute(attribute) || "");
     return Number.isFinite(value) ? value : 0;
   };
+  var normalizeFontWeightKey = (value) => {
+    const raw = String(value || "").trim().toLowerCase();
+    if (!raw || raw === "normal" || raw === "400") return "normal";
+    if (raw === "bold" || raw === "bolder") return "bold";
+    const num = Number.parseFloat(raw);
+    if (Number.isFinite(num)) return num >= 600 ? "bold" : "normal";
+    return raw;
+  };
+  var normalizeFontStyleKey = (value) => {
+    const raw = String(value || "").trim().toLowerCase();
+    if (raw === "italic" || raw === "oblique") return "italic";
+    return "normal";
+  };
   var getFontGlyph = (textToSvg, character) => {
     const font = textToSvg.font;
     return font?.charToGlyph?.(character);
   };
   var hasUsableGlyph = (textToSvg, character) => {
-    const glyph = getFontGlyph(textToSvg, character);
-    if (!glyph) return true;
     if (/^\s$/u.test(character)) return true;
-    if (glyph.index === 0) return false;
+    const glyph = getFontGlyph(textToSvg, character);
+    if (!glyph || glyph.index === 0) return false;
     const commands = glyph.path?.commands;
-    return !commands || commands.length > 0;
+    return Array.isArray(commands) && commands.length > 0;
+  };
+  var getFontCapHeightRatio = (textToSvg) => {
+    const font = textToSvg?.font;
+    const upm = Number(font?.unitsPerEm) || 1000;
+    const os2Cap = Number(font?.tables?.os2?.sCapHeight);
+    if (Number.isFinite(os2Cap) && os2Cap > 0) {
+      const ratio = os2Cap / upm;
+      if (ratio > 0.35 && ratio < 1.15) return ratio;
+    }
+    for (const sample of ["H", "T", "E", "A"]) {
+      const glyph = getFontGlyph(textToSvg, sample);
+      if (glyph && glyph.index > 0) {
+        const bbox = typeof glyph.getBoundingBox === "function" ? glyph.getBoundingBox() : null;
+        const yMax = Number(bbox?.y2 ?? glyph.yMax);
+        if (Number.isFinite(yMax) && yMax > 0) {
+          const ratio = yMax / upm;
+          if (ratio > 0.35 && ratio < 1.15) return ratio;
+        }
+      }
+    }
+    return 0.7;
+  };
+  var detectPreferredFallbackCategory = (family, textToSvg) => {
+    const panoseSerif = Number(textToSvg?.font?.tables?.os2?.panose?.[1]);
+    if (Number.isFinite(panoseSerif)) {
+      if (panoseSerif >= 11 && panoseSerif <= 15) return "sans";
+      if (panoseSerif >= 2 && panoseSerif <= 10) return "serif";
+    }
+    const lower = String(family || "").toLowerCase();
+    if (/(sans|arial|helvetica|gothic|yahei|segoe|calibri|montserrat|lato|futura|avenir|century|gill|roboto|inter|poppins|open\s*sans)/.test(lower)) {
+      return "sans";
+    }
+    return "serif";
+  };
+  var findLayerLabel = (element) => {
+    let cursor = element;
+    while (cursor && cursor.localName !== "svg") {
+      const name = cursor.getAttribute("data-name") || cursor.getAttribute("id");
+      if (name) return name;
+      cursor = cursor.parentElement;
+    }
+    return "未命名图层";
+  };
+  var parseLetterSpacingPx = (element) => {
+    const raw = styleValue(element, "letter-spacing");
+    if (!raw || raw === "normal") return 0;
+    const value = Number.parseFloat(raw);
+    return Number.isFinite(value) ? value : 0;
+  };
+  var applyFauxBoldStyle = (path, text, fontSize) => {
+    const styleMap = parseInlineStyleMap(path.getAttribute("style"));
+    const existingStroke = styleMap.get("stroke") || path.getAttribute("stroke") || "";
+    if (existingStroke && existingStroke.toLowerCase() !== "none") return;
+    const fill = styleMap.get("fill") || path.getAttribute("fill") || styleValue(text, "fill") || "#000000";
+    if (!fill || fill.toLowerCase() === "none") return;
+    const strokeWidth = Math.max(0.15, Number((fontSize * 0.042).toFixed(4)));
+    styleMap.set("stroke", fill);
+    styleMap.set("stroke-width", String(strokeWidth));
+    styleMap.set("stroke-linejoin", "round");
+    styleMap.set("stroke-linecap", "round");
+    styleMap.set("paint-order", "stroke fill");
+    path.setAttribute("style", serializeInlineStyleMap(styleMap));
+  };
+  var applyFauxItalicTransform = (path, originX, originY) => {
+    const x = Number.isFinite(originX) ? Number(originX.toFixed(4)) : 0;
+    const y = Number.isFinite(originY) ? Number(originY.toFixed(4)) : 0;
+    const skew = `translate(${x} ${y}) skewX(-12) translate(${-x} ${-y})`;
+    const existing = String(path.getAttribute("transform") || "").trim();
+    path.setAttribute("transform", existing ? `${existing} ${skew}` : skew);
   };
   var loadFont = (url) => {
     const cached = fontCache.get(url);
@@ -12421,16 +12536,40 @@ var ImageMapEditorSvgExportBundle = (() => {
     target2.setAttribute("xml:space", "preserve");
   };
   var replaceTextWithPaths = async (document2, root, fontSources, fallbackFontSources) => {
-    const sourceByFamily = new Map(
-      fontSources.filter((source) => source?.family && String(source.url || "").trim()).map((source) => [normalizeFamily(source.family), source])
-    );
-    const fallbackFonts = /* @__PURE__ */ new Map();
+    const validSources = (fontSources || []).filter((source) => source?.family && String(source.loadUrl || source.url || "").trim());
+    const sourceByExact = /* @__PURE__ */ new Map();
+    const sourceByWeight = /* @__PURE__ */ new Map();
+    const sourceByFamily = /* @__PURE__ */ new Map();
+    for (const source of validSources) {
+      const fam = normalizeFamily(source.family);
+      const w = normalizeFontWeightKey(source.weight);
+      const s = normalizeFontStyleKey(source.style);
+      sourceByExact.set(`${fam}\u0000${w}\u0000${s}`, source);
+      if (!sourceByWeight.has(`${fam}\u0000${w}`)) sourceByWeight.set(`${fam}\u0000${w}`, source);
+      if (!sourceByFamily.has(fam)) sourceByFamily.set(fam, source);
+    }
+    const resolveFontSource = (rawFamily, rawWeight, rawStyle) => {
+      const fam = normalizeFamily(rawFamily);
+      const w = normalizeFontWeightKey(rawWeight);
+      const s = normalizeFontStyleKey(rawStyle);
+      return sourceByExact.get(`${fam}\u0000${w}\u0000${s}`) || sourceByWeight.get(`${fam}\u0000${w}`) || sourceByFamily.get(fam);
+    };
     const fallbackFontPromises = /* @__PURE__ */ new Map();
-    const fallbackSources = fallbackFontSources.filter((source) => source?.family && String(source.url || "").trim());
-    const getFallbackFont = async (character) => {
-      const cached = fallbackFonts.get(character);
-      if (cached) return cached;
-      for (const source of fallbackSources) {
+    const fallbackSources = (fallbackFontSources || []).filter((source) => source?.family && String(source.loadUrl || source.url || "").trim());
+    const orderedFallbackSources = (preferredCategory) => {
+      const rank = (source) => {
+        const cat = String(source.category || "").toLowerCase();
+        if (cat === "priority" || !cat) return 0;
+        if (cat === preferredCategory) return 1;
+        if (cat === "serif" || cat === "sans") return 2;
+        return 3;
+      };
+      return [...fallbackSources].sort((a, b) => rank(a) - rank(b));
+    };
+    const getFallbackFont = async (character, preferredCategory, cacheMap) => {
+      const cacheKey = `${preferredCategory}\u0000${character}`;
+      if (cacheMap.has(cacheKey)) return cacheMap.get(cacheKey);
+      for (const source of orderedFallbackSources(preferredCategory)) {
         const url = source.loadUrl || source.url;
         let promise = fallbackFontPromises.get(url);
         if (!promise) {
@@ -12440,76 +12579,127 @@ var ImageMapEditorSvgExportBundle = (() => {
         try {
           const candidate = await promise;
           if (!hasUsableGlyph(candidate, character)) continue;
-          fallbackFonts.set(character, candidate);
+          cacheMap.set(cacheKey, candidate);
           return candidate;
         } catch {
         }
       }
+      cacheMap.set(cacheKey, void 0);
       return void 0;
     };
+    const fallbackCache = /* @__PURE__ */ new Map();
+    const blockingErrors = [];
     for (const text of Array.from(root.querySelectorAll("text"))) {
-      const source = sourceByFamily.get(normalizeFamily(styleValue(text, "font-family")));
+      if (!text.parentElement) continue;
+      const spans = Array.from(text.children).filter((child) => child.localName === "tspan");
+      const textRuns = spans.length ? spans : [text];
+      const allVisibleChars = [];
+      for (const run of textRuns) {
+        for (const ch of Array.from(run.textContent || "")) {
+          if (ch !== "\uFE0E" && ch !== "\uFE0F" && !/\s/u.test(ch)) allVisibleChars.push(ch);
+        }
+      }
+      if (!allVisibleChars.length) continue;
+      const rawFamily = styleValue(text, "font-family");
+      const rawWeight = styleValue(text, "font-weight");
+      const rawStyle = styleValue(text, "font-style");
       const fontSize = Number.parseFloat(styleValue(text, "font-size"));
-      if (!source || !Number.isFinite(fontSize) || fontSize <= 0 || !text.parentElement) continue;
+      const layerLabel = findLayerLabel(text);
+      if (!Number.isFinite(fontSize) || fontSize <= 0) {
+        blockingErrors.push(`\u56FE\u5C42\u300C${layerLabel}\u300D\u5B57\u53F7\u65E0\u6548\uFF0C\u65E0\u6CD5\u8F6C\u66F2`);
+        continue;
+      }
+      const source = resolveFontSource(rawFamily, rawWeight, rawStyle);
+      if (!source) {
+        blockingErrors.push(`\u56FE\u5C42\u300C${layerLabel}\u300D\u7F3A\u5C11\u5B57\u4F53\u6587\u4EF6\u914D\u7F6E\uFF08\u5B57\u4F53\uFF1A${rawFamily || "\u672A\u6307\u5B9A"}\uFF09\uFF0C\u65E0\u6CD5\u8F6C\u66F2`);
+        continue;
+      }
       let textToSvg;
       try {
         textToSvg = await loadFont(source.loadUrl || source.url);
       } catch (error) {
-        console.warn(`[text-to-svg] \u5B57\u4F53\u65E0\u6CD5\u8F6C\u6362\u4E3A\u8DEF\u5F84\uFF1A${source.family}`, error);
+        blockingErrors.push(`\u56FE\u5C42\u300C${layerLabel}\u300D\u5B57\u4F53\u300C${source.family}\u300D\u89E3\u6790\u5931\u8D25\uFF1A${error?.message || error}`);
         continue;
       }
-      const spans = Array.from(text.children).filter((child) => child.localName === "tspan");
-      const textRuns = spans.length ? spans : [text];
+      const preferredCategory = detectPreferredFallbackCategory(source.family, textToSvg);
+      const primaryCapRatio = getFontCapHeightRatio(textToSvg);
+      const os2 = textToSvg.font?.tables?.os2;
+      const weightClass = Number(os2?.usWeightClass) || 400;
+      const fsSelection = Number(os2?.fsSelection) || 0;
+      const italicAngle = Number(textToSvg.font?.tables?.post?.italicAngle) || 0;
+      const needsFauxBold = normalizeFontWeightKey(rawWeight) === "bold" && weightClass < 600;
+      const needsFauxItalic = normalizeFontStyleKey(rawStyle) === "italic" && (fsSelection & 1) === 0 && italicAngle === 0;
+      const letterSpacingPx = parseLetterSpacingPx(text);
+      const letterSpacingEm = letterSpacingPx ? letterSpacingPx / fontSize : false;
       const paths = [];
-      let fallbackTextCount = 0;
+      const missingChars = /* @__PURE__ */ new Set();
       for (const run of textRuns) {
         const content = run.textContent || "";
         if (!content) continue;
         const x = numberValue(run, "x");
         const y = numberValue(run, "y");
+        const runFallbackFonts = /* @__PURE__ */ new Map();
+        const runFallbackSizes = /* @__PURE__ */ new Map();
         const contentCharacters = Array.from(content).filter((character) => character !== "\uFE0E" && character !== "\uFE0F" && !/\s/u.test(character));
         for (const character of contentCharacters) {
-          if (!hasUsableGlyph(textToSvg, character)) await getFallbackFont(character);
+          if (!hasUsableGlyph(textToSvg, character)) {
+            const fb = await getFallbackFont(character, preferredCategory, fallbackCache);
+            if (fb) {
+              runFallbackFonts.set(character, fb);
+              const fbCapRatio = getFontCapHeightRatio(fb);
+              const factor = Math.min(1.35, Math.max(0.72, primaryCapRatio / fbCapRatio));
+              runFallbackSizes.set(character, fontSize * factor);
+            } else {
+              missingChars.add(character);
+            }
+          }
         }
+        if (missingChars.size > 0) continue;
         const textPaths = buildWhitespaceSafePathRuns(content, x, y, {
           getAdvanceWidth: (value) => {
-            const characterFont = Array.from(value).length === 1 ? fallbackFonts.get(value) : void 0;
-            return (characterFont || textToSvg).getWidth(value, { fontSize, kerning: true });
+            const isSingle = Array.from(value).length === 1;
+            const fbFont = isSingle ? runFallbackFonts.get(value) : void 0;
+            const targetFont = fbFont || textToSvg;
+            const targetSize = (isSingle && runFallbackSizes.get(value)) || fontSize;
+            const opts = { fontSize: targetSize, kerning: true };
+            if (letterSpacingEm) opts.letterSpacing = letterSpacingPx / targetSize;
+            return targetFont.getWidth(value, opts);
           },
-          getPathData: (value, pathX, pathY) => (Array.from(value).length === 1 ? fallbackFonts.get(value) || textToSvg : textToSvg).getD(value, {
-            x: pathX,
-            y: pathY,
-            fontSize,
-            kerning: true
-          }),
-          normalizeCharacter: (character) => {
-            return character;
+          getPathData: (value, pathX, pathY) => {
+            const isSingle = Array.from(value).length === 1;
+            const fbFont = isSingle ? runFallbackFonts.get(value) : void 0;
+            const targetFont = fbFont || textToSvg;
+            const targetSize = (isSingle && runFallbackSizes.get(value)) || fontSize;
+            const opts = { x: pathX, y: pathY, fontSize: targetSize, kerning: true };
+            if (letterSpacingEm) opts.letterSpacing = letterSpacingPx / targetSize;
+            return targetFont.getD(value, opts);
           },
-          isolateCharacter: (character) => fallbackFonts.has(character),
-          keepCharacterAsText: (character) => !hasUsableGlyph(textToSvg, character) && !fallbackFonts.has(character)
+          normalizeCharacter: (character) => character,
+          isolateCharacter: (character) => runFallbackFonts.has(character),
+          keepCharacterAsText: () => false
         });
         textPaths.forEach((runPath) => {
-          if (runPath.text !== void 0) {
-            const fallbackText = document2.createElementNS(SVG_NAMESPACE2, "text");
-            copyFallbackTextAttributes(text, fallbackText, fallbackTextCount === 0);
-            fallbackText.setAttribute("x", String(runPath.x ?? x));
-            fallbackText.setAttribute("y", String(runPath.y ?? y));
-            fallbackText.setAttribute("data-symbol-fallback", "true");
-            fallbackText.textContent = runPath.text;
-            text.parentElement?.insertBefore(fallbackText, text);
-            fallbackTextCount += 1;
-            return;
-          }
           if (!runPath.d) return;
           const path = document2.createElementNS(SVG_NAMESPACE2, "path");
           copyPathAttributes(text, path);
+          if (needsFauxBold) applyFauxBoldStyle(path, text, fontSize);
+          if (needsFauxItalic) applyFauxItalicTransform(path, x, y);
           path.setAttribute("d", runPath.d);
           paths.push(path);
         });
       }
-      if (!paths.length && fallbackTextCount === 0) continue;
+      if (missingChars.size > 0) {
+        const display = Array.from(missingChars).map((ch) => `\u300C${ch}\u300D(U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")})`).join("\u3001");
+        blockingErrors.push(`\u56FE\u5C42\u300C${layerLabel}\u300D(\u5B57\u4F53 ${source.family}) \u5B58\u5728\u65E0\u6CD5\u8F6C\u66F2\u7684\u7F3A\u5931\u5B57\u7B26\uFF1A${display}`);
+        continue;
+      }
+      if (!paths.length) continue;
       paths.forEach((path) => text.parentElement?.insertBefore(path, text));
       text.remove();
+    }
+    if (blockingErrors.length > 0) {
+      const uniqueErrors = Array.from(new Set(blockingErrors));
+      throw new Error(`\u8F6C\u66F2\u5931\u8D25\uFF0C\u5DF2\u62E6\u622A\u751F\u6210\uFF1A${uniqueErrors.join("\uFF1B")}`);
     }
   };
   var formatSvg2 = (svg) => {
@@ -12522,8 +12712,9 @@ var ImageMapEditorSvgExportBundle = (() => {
       return line;
     }).join("\n");
   };
-  var exportTextToSvg = async ({ fontSources, fallbackFontSources = [], ...options }) => {
+  var exportTextToSvg = async ({ fontSources, fallbackFontSources = [], deferTextToServer = false, ...options }) => {
     const editableSvg = exportCorelCompatibleSvg(options);
+    if (deferTextToServer) return editableSvg;
     const document2 = new DOMParser().parseFromString(editableSvg, "image/svg+xml");
     const root = document2.documentElement;
     if (document2.querySelector("parsererror") || root.localName !== "svg") throw new Error("\u53EF\u7F16\u8F91 SVG XML \u65E0\u6548");

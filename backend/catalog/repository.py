@@ -333,6 +333,11 @@ class CatalogRepository:
                     raise RuntimeError(
                         f"数据库结构不完整，请先执行独立迁移：{table} 缺少字段 {', '.join(missing)}"
                     )
+            CatalogRepository._ensure_columns(
+                connection,
+                "products",
+                {"bound_font_ids_json": "LONGTEXT NULL"},
+            )
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS inner_page_font_layout_library (
                     id INTEGER PRIMARY KEY AUTO_INCREMENT,
@@ -742,6 +747,7 @@ class CatalogRepository:
                 spine_width_page_rules_json LONGTEXT NULL,
                 spine_safe_distance_json LONGTEXT NULL,
                 back_cover_safe_distance_json LONGTEXT NULL,
+                bound_font_ids_json LONGTEXT NULL,
                 enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
@@ -769,6 +775,7 @@ class CatalogRepository:
                 "cover_safe_distance_json": "LONGTEXT NULL",
                 "spine_safe_distance_json": "LONGTEXT NULL",
                 "back_cover_safe_distance_json": "LONGTEXT NULL",
+                "bound_font_ids_json": "LONGTEXT NULL",
             },
         )
         connection.execute(
@@ -1679,6 +1686,7 @@ class CatalogRepository:
         if spine_width_mode != "page_count_table":
             spine_width_page_rules = {}
         safe_distances = self._product_safe_distance_values(payload)
+        font_ids = self._payload_int_list(payload.get("font_ids") or [])
         shop_id = self._product_owner_from_payload(payload)
         shop_ids = [shop_id]
         product_pages = self._product_page_settings(payload)
@@ -1694,10 +1702,10 @@ class CatalogRepository:
                     spine_width_formula_json,
                     spine_width_page_rules_json,
                     cover_safe_distance_json, spine_safe_distance_json,
-                    back_cover_safe_distance_json,
+                    back_cover_safe_distance_json, bound_font_ids_json,
                     use_safe_distance, enabled, created_at, updated_at, shop_id,
                     page_count, page_count_options_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name,
@@ -1715,6 +1723,7 @@ class CatalogRepository:
                     json_dump(safe_distances["cover_safe_distance"]),
                     json_dump(safe_distances["spine_safe_distance"]),
                     json_dump(safe_distances["back_cover_safe_distance"]),
+                    json_dump(font_ids),
                     int(bool(payload.get("use_safe_distance", True))),
                     int(bool(payload.get("enabled", True))),
                     now,
@@ -1885,6 +1894,11 @@ class CatalogRepository:
                 "back_cover_safe_distance_json": json_dump(
                     safe_distances["back_cover_safe_distance"]
                 ),
+                "bound_font_ids_json": (
+                    json_dump(self._payload_int_list(payload.get("font_ids") or []))
+                    if "font_ids" in payload
+                    else (existing.get("bound_font_ids_json") or "[]")
+                ),
                 "enabled": int(bool(payload.get("enabled"))) if "enabled" in payload else existing["enabled"],
                 "updated_at": utc_now(),
             }
@@ -1908,6 +1922,7 @@ class CatalogRepository:
                     cover_safe_distance_json = :cover_safe_distance_json,
                     spine_safe_distance_json = :spine_safe_distance_json,
                     back_cover_safe_distance_json = :back_cover_safe_distance_json,
+                    bound_font_ids_json = :bound_font_ids_json,
                     use_safe_distance = :use_safe_distance,
                     enabled = :enabled,
                     updated_at = :updated_at
@@ -1923,6 +1938,15 @@ class CatalogRepository:
                 """,
                 (spine_width_mode, updates["updated_at"], product_id),
             )
+            if common_spec_values:
+                self._sync_product_common_specs_to_templates(
+                    connection,
+                    product_id,
+                    common_spec_values,
+                    spine_width_mode=spine_width_mode,
+                    spine_width_formula=spine_width_formula,
+                    now=updates["updated_at"],
+                )
             if names is not None or shop_ids is not None:
                 old_names = self._product_names(connection, product_id)
                 old_shops = self._product_shop_ids(connection, product_id)
@@ -2101,6 +2125,22 @@ class CatalogRepository:
         ).fetchall()]
         data["shop_ids"] = [item["id"] for item in data["shops"]]
         data["size_template_ids"] = [item["id"] for item in connection.execute("SELECT id FROM size_templates WHERE product_id = ? ORDER BY id", (row["id"],)).fetchall()]
+        font_ids = CatalogRepository._payload_int_list(
+            json_load(data.pop("bound_font_ids_json", "[]"), [])
+        )
+        data["font_ids"] = font_ids
+        if font_ids:
+            font_rows = connection.execute(
+                f"SELECT * FROM fonts WHERE id IN ({placeholders(font_ids)}) AND enabled = 1",
+                font_ids,
+            ).fetchall()
+            fonts_by_id = {
+                int(font_row["id"]): CatalogRepository._font_row_to_dict(font_row)
+                for font_row in font_rows
+            }
+            data["bound_fonts"] = [fonts_by_id[font_id] for font_id in font_ids if font_id in fonts_by_id]
+        else:
+            data["bound_fonts"] = []
         return data
 
     @classmethod
@@ -2748,7 +2788,22 @@ class CatalogRepository:
             raise LookupError("尺寸模板不存在")
         return self._size_template_row_to_dict(row)
 
-    def get_size_template_detail(self, template_id: int):
+    def list_spec_choices(self, shop_id: int, product_id: int):
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT st.id, st.template_name, opt.size_option_id, opt.label "
+                "FROM size_templates st LEFT JOIN size_template_options opt ON opt.size_template_id = st.id "
+                "WHERE st.shop_id = ? AND st.product_id = ? ORDER BY st.id DESC, opt.sort_order, opt.id",
+                (shop_id, product_id),
+            ).fetchall()
+        templates = {}
+        for row in rows:
+            template = templates.setdefault(row["id"], {"id": row["id"], "name": row["template_name"], "options": []})
+            if row["size_option_id"] is not None:
+                template["options"].append({"id": row["size_option_id"], "label": row["label"]})
+        return list(templates.values())
+
+    def get_size_template_detail(self, template_id: int, option_id: str | None = None):
         """Return size-editing data without product or font-layout payloads."""
         with self.connect() as connection:
             columns = [
@@ -2773,7 +2828,7 @@ class CatalogRepository:
             ).fetchone()
         if row is None:
             raise LookupError("尺寸模板不存在")
-        return self._size_template_row_to_dict(row, include_related=False)
+        return self._size_template_row_to_dict(row, include_related=False, option_id=option_id)
 
     def ensure_size_template(
         self,
@@ -4304,6 +4359,22 @@ class CatalogRepository:
             )
         return result
 
+    def replace_size_option_layers(self, template_id: int, option_id: str, layers: dict[str, Any]):
+        with self._lock, self.connect() as connection:
+            row = connection.execute(
+                "SELECT id, size_option_id FROM size_template_options "
+                "WHERE size_template_id = ? AND size_option_id = ? FOR UPDATE",
+                (template_id, option_id),
+            ).fetchone()
+            if row is None or row["size_option_id"] != option_id:
+                raise LookupError("当前模板下的规格不存在，请重新选择")
+            connection.execute(
+                "UPDATE size_template_options SET layers_json = ?, updated_at = ? "
+                "WHERE id = ? AND size_template_id = ?",
+                (json_dump(layers), utc_now(), row["id"], template_id),
+            )
+        return {"size_template_id": template_id, "size_option_id": option_id}
+
     def sync_size_template_layer_rules(self, template_id: int, payload: dict[str, Any]):
         source_id = payload["source_size_option_id"]
         target_ids = payload["target_size_option_ids"]
@@ -5684,14 +5755,127 @@ class CatalogRepository:
         return [cls._size_template_option_row_to_dict(row) for row in rows]
 
     @classmethod
-    def _size_template_spec_from_row(cls, connection, row) -> dict[str, Any]:
+    def _size_template_spec_from_row(cls, connection, row, option_id=None) -> dict[str, Any]:
+        if option_id is None:
+            options = cls._size_template_options(connection, int(row["id"]))
+        else:
+            option = connection.execute(
+                "SELECT * FROM size_template_options WHERE size_template_id = ? AND size_option_id = ?",
+                (row["id"], option_id),
+            ).fetchone()
+            if option is None or option["size_option_id"] != option_id:
+                raise LookupError("当前模板下的规格不存在，请重新选择")
+            options = [cls._size_template_option_row_to_dict(option)]
         return cls._normalize_size_spec(
             {
-                "selected": row.get("selected_size_option_id"),
+                "selected": option_id if option_id is not None else row.get("selected_size_option_id"),
                 "display_unit": row.get("display_unit") or "in",
-                "options": cls._size_template_options(connection, int(row["id"])),
+                "options": options,
             }
         )
+
+    @classmethod
+    def _size_template_options_from_common_specs(
+        cls,
+        common_spec_values: list[dict[str, Any]],
+        *,
+        spine_width_mode: str,
+        spine_width_formula: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Convert product common_spec_values into size_template_options payloads."""
+        options: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for spec in common_spec_values:
+            if not isinstance(spec, dict):
+                continue
+            option_id = compact_string(spec.get("label")) or compact_string(spec.get("id"))
+            if not option_id or option_id in seen_ids:
+                continue
+            seen_ids.add(option_id)
+            raw_bleed = spec.get("bleed")
+            if isinstance(raw_bleed, dict):
+                bleed = float(raw_bleed.get("left") or raw_bleed.get("right") or 0)
+            else:
+                bleed = float(raw_bleed or 0)
+            options.append(
+                {
+                    "id": option_id,
+                    "label": option_id,
+                    "size_unit": compact_string(spec.get("unit") or spec.get("size_unit") or "in").lower(),
+                    "single_side_width": float(
+                        spec.get("sideWidth")
+                        if spec.get("sideWidth") is not None
+                        else spec.get("single_side_width") or 0
+                    ),
+                    "single_side_height": float(
+                        spec.get("sideHeight")
+                        if spec.get("sideHeight") is not None
+                        else spec.get("single_side_height") or 0
+                    ),
+                    "bleed": bleed,
+                    "spine_width": float(
+                        spec.get("spineWidth")
+                        if spec.get("spineWidth") is not None
+                        else spec.get("spine_width") or 0
+                    ),
+                    "spine_bleed": float(
+                        spec.get("spineBleed")
+                        if spec.get("spineBleed") is not None
+                        else spec.get("spine_bleed") or 0
+                    ),
+                    "spine_width_mode": (
+                        "fixed"
+                        if spine_width_mode == "range"
+                        else compact_string(spec.get("spineWidthMode") or spec.get("spine_width_mode") or "by_page_count")
+                    ),
+                    "spine_width_formula": (
+                        spine_width_formula or {}
+                        if spine_width_mode == "formula"
+                        else {}
+                    ),
+                }
+            )
+        return options
+
+    @classmethod
+    def _sync_product_common_specs_to_templates(
+        cls,
+        connection,
+        product_id: int,
+        common_spec_values: list[dict[str, Any]],
+        *,
+        spine_width_mode: str,
+        spine_width_formula: dict[str, Any] | None,
+        now: str,
+    ):
+        """Sync non-empty product common specs to all size templates under the product."""
+        options = cls._size_template_options_from_common_specs(
+            common_spec_values,
+            spine_width_mode=spine_width_mode,
+            spine_width_formula=spine_width_formula,
+        )
+        if not options:
+            return
+        option_ids = {item["id"] for item in options}
+        default_option_id = options[0]["id"]
+        templates = connection.execute(
+            "SELECT id, selected_size_option_id FROM size_templates WHERE product_id = ? ORDER BY id",
+            (product_id,),
+        ).fetchall()
+        for template in templates:
+            template_id = int(template["id"])
+            cls._upsert_size_template_options_preserving_variants(
+                connection,
+                template_id,
+                options,
+                now,
+            )
+            current_selected = compact_string(template.get("selected_size_option_id"))
+            if current_selected not in option_ids:
+                connection.execute(
+                    "UPDATE size_templates SET selected_size_option_id = ?, updated_at = ? WHERE id = ?",
+                    (default_option_id, now, template_id),
+                )
 
     @classmethod
     def _insert_size_template_option(
@@ -6440,12 +6624,12 @@ class CatalogRepository:
             ),
         )
 
-    def _size_template_row_to_dict(self, row, *, include_related: bool = True):
+    def _size_template_row_to_dict(self, row, *, include_related: bool = True, option_id=None):
         from backend.templates.size_variants import build_size_form
 
         data = dict(row)
         with self.connect() as connection:
-            size_spec = self._size_template_spec_from_row(connection, data)
+            size_spec = self._size_template_spec_from_row(connection, data, option_id)
         product_names_json = data.pop(
             "product_names_json",
             data.get("product_names", "[]"),

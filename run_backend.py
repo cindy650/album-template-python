@@ -64,7 +64,7 @@ def main():
     parser.add_argument("--check", action="store_true", help="Check configuration and exit")
     parser.add_argument(
         "--mysql-client-file", type=Path,
-        default=Path("D:/mysql-album-3307/root-client.ini"),
+        default=Path("E:/mysql-album-3307/root-client.ini"),
         help="Local MySQL client configuration (dev only)",
     )
     args = parser.parse_args()
@@ -94,6 +94,7 @@ def main():
         port=port,
         reload=(args.env == "prod" and os.getenv("BACKEND_RELOAD", "false").lower()
                 in {"1", "true", "yes", "on"}),
+        timeout_graceful_shutdown=2,
     )
 
 

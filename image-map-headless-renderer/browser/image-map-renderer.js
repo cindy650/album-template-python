@@ -771,18 +771,30 @@
 
   function collectFontSources(objects, options = {}) {
     const fonts = new Map();
-    visit(objects, object => {
-      const family = String(object.fontFamily || '').trim();
-      const url = String(object.fontUrl || object.font_url || '').trim();
-      const loadUrl = String(object.fontDataUrl || '').trim() || url;
+    const recordFont = (entry, fallbackWeight = 'normal', fallbackStyle = 'normal') => {
+      if (!entry || typeof entry !== 'object') return;
+      const family = String(entry.fontFamily || '').trim();
+      const url = String(entry.fontUrl || entry.font_url || '').trim();
+      const loadUrl = String(entry.fontDataUrl || '').trim() || url;
       if (!family || !url) return;
-      const weight = object.fontWeight || 'normal';
-      const style = object.fontStyle || 'normal';
+      const weight = entry.fontWeight || fallbackWeight || 'normal';
+      const style = entry.fontStyle || fallbackStyle || 'normal';
       const key = `${family}\u0000${url}\u0000${weight}\u0000${style}`;
       fonts.set(key, { family, url, loadUrl, weight, style });
+    };
+    visit(objects, object => {
+      recordFont(object);
+      if (options.textToSvg && object.styles && !Array.isArray(object.styles)) {
+        for (const line of Object.values(object.styles)) {
+          if (!line || typeof line !== 'object') continue;
+          for (const charStyle of Object.values(line)) {
+            recordFont(charStyle, object.fontWeight || 'normal', object.fontStyle || 'normal');
+          }
+        }
+      }
     });
     return [...fonts.values()].map(font => options.textToSvg
-      ? { family: font.family, url: font.url, loadUrl: font.loadUrl }
+      ? { family: font.family, url: font.url, loadUrl: font.loadUrl, weight: font.weight, style: font.style }
       : font);
   }
 
@@ -825,6 +837,7 @@
       layerNames: layerNames(objects),
       fontSources: collectFontSources(objects, { textToSvg }),
       fallbackFontSources: textToSvg ? (renderOptions.fallbackFontSources || []) : [],
+      deferTextToServer: textToSvg ? Boolean(renderOptions.deferTextToServer) : false,
       // Print dimensions and bleed guides are editor-only overlays and must
       // not be included in exported SVG artwork.
       printGuides: [],
@@ -1044,6 +1057,61 @@
     return object;
   }
 
+  function readSfntFontStyleFlags(buffer) {
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 12) return null;
+    const view = new DataView(buffer);
+    const sig = view.getUint32(0, false);
+    // TrueType (0x00010000 / 'true') or OpenType CFF ('OTTO')
+    if (sig !== 0x00010000 && sig !== 0x4F54544F && sig !== 0x74727565) return null;
+    const numTables = view.getUint16(4, false);
+    if (numTables > 4096 || 12 + numTables * 16 > buffer.byteLength) return null;
+    let weightClass = 400;
+    let isItalic = false;
+    for (let index = 0; index < numTables; index += 1) {
+      const offset = 12 + index * 16;
+      const tag = String.fromCharCode(
+        view.getUint8(offset),
+        view.getUint8(offset + 1),
+        view.getUint8(offset + 2),
+        view.getUint8(offset + 3),
+      );
+      const tableOffset = view.getUint32(offset + 8, false);
+      const tableLength = view.getUint32(offset + 12, false);
+      if (tableOffset + tableLength > buffer.byteLength) continue;
+      if (tag === 'OS/2' && tableLength >= 64) {
+        weightClass = view.getUint16(tableOffset + 4, false) || 400;
+        const fsSelection = view.getUint16(tableOffset + 62, false);
+        if ((fsSelection & 1) !== 0) isItalic = true;
+      } else if (tag === 'post' && tableLength >= 8) {
+        const italicAngle = view.getInt32(tableOffset + 4, false);
+        if (italicAngle !== 0) isItalic = true;
+      }
+    }
+    return {
+      weightClass,
+      isBold: weightClass >= 600,
+      isItalic,
+    };
+  }
+
+  function isBoldDescriptor(weight) {
+    const raw = String(weight || '').trim().toLowerCase();
+    if (raw === 'bold' || raw === 'bolder') return true;
+    const num = Number.parseFloat(raw);
+    return Number.isFinite(num) && num >= 600;
+  }
+
+  function isItalicDescriptor(style) {
+    const raw = String(style || '').trim().toLowerCase();
+    return raw === 'italic' || raw === 'oblique';
+  }
+
+  async function fetchFontArrayBuffer(url) {
+    const response = await global.fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response.arrayBuffer();
+  }
+
   async function loadFonts(objects, warnings) {
     const fonts = new Map();
     visit(objects, object => {
@@ -1052,13 +1120,38 @@
       if (!family || !url) return;
       const weight = String(object.fontWeight || 'normal');
       const style = String(object.fontStyle || 'normal');
-      fonts.set(`${family}\u0000${weight}\u0000${style}`, { family, url, weight, style });
+      fonts.set(`${family}\u0000${url}\u0000${weight}\u0000${style}`, { family, url, weight, style });
     });
+    const registered = new Set();
     for (const font of fonts.values()) {
       try {
-        const face = new FontFace(font.family, `url(${JSON.stringify(font.url)})`, {
-          weight: font.weight,
-          style: font.style,
+        let source = `url(${JSON.stringify(font.url)})`;
+        let effectiveWeight = font.weight;
+        let effectiveStyle = font.style;
+        try {
+          const buffer = await fetchFontArrayBuffer(font.url);
+          const flags = readSfntFontStyleFlags(buffer);
+          source = buffer;
+          if (flags) {
+            // Do not claim a Regular/upright font file is bold/italic; keep its
+            // honest descriptor so Chromium synthesizes faux bold/italic just
+            // like the frontend editor canvas.
+            if (isBoldDescriptor(effectiveWeight) && !flags.isBold) {
+              effectiveWeight = 'normal';
+            }
+            if (isItalicDescriptor(effectiveStyle) && !flags.isItalic) {
+              effectiveStyle = 'normal';
+            }
+          }
+        } catch {
+          // Fall back to direct URL loading if fetch/buffer inspection fails.
+        }
+        const regKey = `${font.family}\u0000${effectiveWeight}\u0000${effectiveStyle}`;
+        if (registered.has(regKey)) continue;
+        registered.add(regKey);
+        const face = new FontFace(font.family, source, {
+          weight: effectiveWeight,
+          style: effectiveStyle,
         });
         await face.load();
         global.document.fonts.add(face);

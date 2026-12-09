@@ -5,6 +5,7 @@ import base64
 from collections import OrderedDict
 from copy import deepcopy
 from functools import lru_cache
+import importlib.util
 import json
 import mimetypes
 import struct
@@ -196,13 +197,15 @@ class ImageMapRendererSession:
             (base_directory or Path.cwd()).resolve(),
             resource_loader=self.resource_loader,
         )
+        want_svg = bool(svg_path or include_svg)
+        want_text_to_svg = bool(text_to_svg_path or include_text_to_svg)
         formats = [
             name
             for name, path_value in (
                 ("jpg", jpg_path),
                 ("png", png_path),
-                ("svg", svg_path or include_svg),
-                ("text-to-svg", text_to_svg_path or include_text_to_svg),
+                ("svg", want_svg or want_text_to_svg),
+                ("text-to-svg", want_text_to_svg),
             )
             if path_value
         ]
@@ -216,6 +219,7 @@ class ImageMapRendererSession:
             "formats": formats,
             "fontSources": font_sources,
             "fallbackFontSources": fallback_font_sources(),
+            "deferTextToServer": want_text_to_svg,
         }
         if self.render_count >= self.recycle_after:
             self._close_browser()
@@ -255,11 +259,24 @@ class ImageMapRendererSession:
                     f"[IMAGE MAP][FONT] Chromium 加载失败：{family}：{error_detail}",
                     flush=True,
                 )
+        svg_content = result.get("svg") or images.get("svg") or ""
+        text_to_svg_content = result.get("textToSvg") or images.get("textToSvg") or ""
+        if want_text_to_svg:
+            source_svg = text_to_svg_content or svg_content
+            if not source_svg:
+                raise RuntimeError("转曲失败：未生成基础 SVG")
+            converter = _load_vector_text_to_svg_module()
+            text_to_svg_content = converter.convert_svg_text_to_paths(
+                source_svg,
+                browser=self._browser,
+                primary_fonts=_extract_embedded_font_buffers(document),
+                fallback_fonts=list(_fallback_font_buffers()),
+            )
+        if not want_svg:
+            svg_content = ""
         for format_name, output_path in (("jpg", jpg_path), ("png", png_path)):
             if output_path:
                 write_data_url(Path(output_path), images[format_name])
-        svg_content = result.get("svg") or images.get("svg") or ""
-        text_to_svg_content = result.get("textToSvg") or images.get("textToSvg") or ""
         if svg_path:
             svg_path = Path(svg_path)
             svg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -310,6 +327,10 @@ class ImageMapRendererSession:
             self._page = self._browser.new_page(
                 viewport={"width": 1280, "height": 800},
                 device_scale_factor=1,
+            )
+            self._page.route(
+                f"{_FALLBACK_FONT_ROUTE_PREFIX}*",
+                _fulfill_system_fallback_font_route,
             )
             self._page.goto(RUNNER)
             self._page.wait_for_function(
@@ -592,9 +613,123 @@ def collect_font_sources(document: Any, base_directory: Path) -> list[dict[str, 
     return list(sources.values())
 
 
+_FALLBACK_FONT_ROUTE_PREFIX = "https://fallback-fonts.local/"
+_SYSTEM_FALLBACK_FONT_CANDIDATES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    (
+        "serif-times",
+        "Times New Roman",
+        "serif",
+        (
+            "C:/Windows/Fonts/times.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSerif-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+        ),
+    ),
+    (
+        "serif-georgia",
+        "Georgia",
+        "serif",
+        (
+            "C:/Windows/Fonts/georgia.ttf",
+        ),
+    ),
+    (
+        "sans-arial",
+        "Arial",
+        "sans",
+        (
+            "C:/Windows/Fonts/arial.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ),
+    ),
+    (
+        "sans-segoeui",
+        "Segoe UI",
+        "sans",
+        (
+            "C:/Windows/Fonts/segoeui.ttf",
+        ),
+    ),
+    (
+        "symbol-segoe",
+        "Segoe UI Symbol",
+        "symbol",
+        (
+            "C:/Windows/Fonts/seguisym.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+            "/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf",
+            "/usr/share/fonts/truetype/symbola/Symbola.ttf",
+        ),
+    ),
+    (
+        "symbol-basic",
+        "Symbol",
+        "symbol",
+        (
+            "C:/Windows/Fonts/symbol.ttf",
+        ),
+    ),
+)
+
+
+@lru_cache(maxsize=1)
+def _system_fallback_font_registry() -> dict[str, tuple[str, str, Path]]:
+    """Discover installed OS TTF/OTF fallback fonts for text-to-svg curve conversion."""
+    registry: dict[str, tuple[str, str, Path]] = {}
+    seen_paths: set[Path] = set()
+    for slug, family, category, candidates in _SYSTEM_FALLBACK_FONT_CANDIDATES:
+        for candidate in candidates:
+            path = Path(candidate)
+            if not path.is_file():
+                continue
+            resolved = path.resolve()
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            registry[slug] = (family, category, resolved)
+            break
+    return registry
+
+
+@lru_cache(maxsize=16)
+def _load_system_fallback_font_bytes(slug: str) -> tuple[bytes, str] | None:
+    entry = _system_fallback_font_registry().get(slug)
+    if entry is None:
+        return None
+    _family, _category, path = entry
+    content = normalize_browser_font(path.read_bytes())
+    mime = mimetypes.guess_type(path.name)[0] or "font/ttf"
+    return content, mime
+
+
+def _fulfill_system_fallback_font_route(route) -> None:
+    url = str(route.request.url or "")
+    slug = url[len(_FALLBACK_FONT_ROUTE_PREFIX):].split("?", 1)[0].strip("/")
+    loaded = _load_system_fallback_font_bytes(slug)
+    if loaded is None:
+        route.fulfill(status=404, body=b"Not Found")
+        return
+    body, content_type = loaded
+    route.fulfill(
+        status=200,
+        body=body,
+        headers={
+            "Content-Type": content_type,
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "public, max-age=31536000",
+        },
+    )
+
+
 @lru_cache(maxsize=1)
 def fallback_font_sources() -> tuple[dict[str, str], ...]:
-    """Embed bundled fallback subsets once per Python process."""
+    """Provide bundled priority subsets plus lazy-loaded OS fallback fonts."""
     fallback_directory = ROOT / "browser" / "fallback-fonts"
 
     def data_url(path: Path) -> str:
@@ -602,16 +737,138 @@ def fallback_font_sources() -> tuple[dict[str, str], ...]:
         mime = mimetypes.guess_type(path.name)[0] or "font/ttf"
         return f"data:{mime};base64,{base64.b64encode(content).decode('ascii')}"
 
-    return (
+    sources: list[dict[str, str]] = [
         {
             "family": "Segoe UI Symbol",
+            "category": "priority",
             "url": data_url(fallback_directory / "seguisym-heart.ttf"),
         },
         {
             "family": "Microsoft YaHei",
+            "category": "priority",
             "url": data_url(fallback_directory / "microsoft-yahei-amp.ttf"),
         },
+    ]
+    for slug, (family, category, _path) in _system_fallback_font_registry().items():
+        sources.append(
+            {
+                "family": family,
+                "category": category,
+                "url": f"{_FALLBACK_FONT_ROUTE_PREFIX}{slug}",
+            }
+        )
+    return tuple(sources)
+
+
+@lru_cache(maxsize=1)
+def _load_vector_text_to_svg_module():
+    module_path = Path(__file__).with_name("vector_text_to_svg.py")
+    spec = importlib.util.spec_from_file_location(
+        "image_map_vector_text_to_svg",
+        module_path,
     )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"无法加载矢量转曲模块：{module_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _decode_data_url(value: str) -> tuple[bytes, str] | None:
+    if not isinstance(value, str) or not value.startswith("data:") or "," not in value:
+        return None
+    header, encoded = value.split(",", 1)
+    mime = header[5:].split(";", 1)[0].strip() or "font/ttf"
+    if ";base64" not in header:
+        return None
+    try:
+        return base64.b64decode(encoded), mime
+    except Exception:
+        return None
+
+
+def _extract_embedded_font_buffers(document: Any) -> list[dict[str, Any]]:
+    """Extract embedded primary font bytes (including character styles) from prepared JSON."""
+    entries: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+
+    def record(item: dict[str, Any], fallback_weight: str = "normal", fallback_style: str = "normal") -> None:
+        family = str(item.get("fontFamily") or item.get("font_family") or "").strip()
+        data_url_val = str(item.get("fontDataUrl") or "").strip()
+        if not family or not data_url_val:
+            return
+        decoded = _decode_data_url(data_url_val)
+        if decoded is None:
+            return
+        raw_bytes, mime = decoded
+        weight = str(item.get("fontWeight") or item.get("font_weight") or fallback_weight or "normal")
+        style = str(item.get("fontStyle") or item.get("font_style") or fallback_style or "normal")
+        url_key = str(item.get("fontUrl") or item.get("font_url") or "") or str(len(raw_bytes))
+        key = (family, url_key, weight, style)
+        entries[key] = {
+            "family": family,
+            "weight": weight,
+            "style": style,
+            "bytes": raw_bytes,
+            "mime": mime,
+        }
+
+    def visit(value: Any) -> None:
+        if isinstance(value, list):
+            for item in value:
+                visit(item)
+            return
+        if not isinstance(value, dict):
+            return
+        record(value)
+        styles = value.get("styles")
+        if isinstance(styles, dict):
+            parent_w = str(value.get("fontWeight") or value.get("font_weight") or "normal")
+            parent_s = str(value.get("fontStyle") or value.get("font_style") or "normal")
+            for line in styles.values():
+                if isinstance(line, dict):
+                    for char_style in line.values():
+                        if isinstance(char_style, dict):
+                            record(char_style, parent_w, parent_s)
+        for child in value.values():
+            if isinstance(child, (dict, list)):
+                visit(child)
+
+    visit(document)
+    return list(entries.values())
+
+
+@lru_cache(maxsize=1)
+def _fallback_font_buffers() -> tuple[dict[str, Any], ...]:
+    """Load bundled priority subsets plus discovered OS fallback font bytes."""
+    fallback_directory = ROOT / "browser" / "fallback-fonts"
+    items: list[dict[str, Any]] = []
+    for family, filename in (
+        ("Segoe UI Symbol", "seguisym-heart.ttf"),
+        ("Microsoft YaHei", "microsoft-yahei-amp.ttf"),
+    ):
+        path = fallback_directory / filename
+        if path.is_file():
+            items.append(
+                {
+                    "family": family,
+                    "category": "priority",
+                    "bytes": normalize_browser_font(path.read_bytes()),
+                    "mime": mimetypes.guess_type(path.name)[0] or "font/ttf",
+                }
+            )
+    for slug, (family, category, _path) in _system_fallback_font_registry().items():
+        loaded = _load_system_fallback_font_bytes(slug)
+        if loaded is not None:
+            raw_bytes, mime = loaded
+            items.append(
+                {
+                    "family": family,
+                    "category": category,
+                    "bytes": raw_bytes,
+                    "mime": mime,
+                }
+            )
+    return tuple(items)
 
 
 def write_data_url(output_path: Path, data_url: str) -> None:

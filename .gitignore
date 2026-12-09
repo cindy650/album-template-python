@@ -14,3 +14,4 @@ generated_template_exports/
 generated_template_images/
 generated_template_jpgs/
 simulated_render/
+.venv/
