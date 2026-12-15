@@ -134,6 +134,22 @@ class DeepSeekProductInformationTranslator:
         translations, _ = self.analyze(product_information)
         return translations
 
+    def translate_fields(self, product_information: dict[str, Any]) -> dict[str, str]:
+        keys = [
+            str(label).strip()
+            for label, value in (product_information or {}).items()
+            if str(label).strip()
+            and str(value).strip()
+            and str(label).strip().casefold() != PRODUCT_IMAGE_FIELD
+        ]
+        if not keys:
+            return {}
+        try:
+            translations = self.translate(product_information)
+        except requests.RequestException as exc:
+            raise RuntimeError(f"商品信息翻译请求失败：{exc}") from exc
+        return dict(zip(keys, translations))
+
     def analyze(
         self,
         product_information: dict[str, Any],

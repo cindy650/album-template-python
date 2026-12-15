@@ -9,6 +9,7 @@ from backend.context import (
     order_repository,
     order_print_image_generator,
     order_service,
+    product_information_translator,
     template_export_service,
     parse_and_publish,
     parse_order_payload,
@@ -363,6 +364,42 @@ async def send_order_preview_images(payload: OrderPrintImageRequest):
             detail=str(exc),
         ) from exc
     return api_success(result, message="订单示意图已发送")
+
+
+@router.post(
+    "/product-information/translate",
+    summary="翻译订单商品信息",
+    description="调用 DeepSeek 翻译接口将订单商品信息翻译为中文，返回按字段名映射的译文。",
+)
+async def translate_order_product_information(payload: OrderPrintImageRequest):
+    try:
+        order = await run_in_threadpool(
+            order_repository.get_by_id_and_order_number,
+            payload.order_id,
+            payload.order_number,
+        )
+        translations = await run_in_threadpool(
+            product_information_translator.translate_fields,
+            order.get("product_information") or {},
+        )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    return api_success(
+        {
+            "order_id": order["id"],
+            "order_number": order["order_number"],
+            "translations": translations,
+        },
+        message="商品信息翻译成功",
+    )
 
 
 @router.post(

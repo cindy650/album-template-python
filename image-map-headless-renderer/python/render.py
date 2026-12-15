@@ -614,6 +614,11 @@ def collect_font_sources(document: Any, base_directory: Path) -> list[dict[str, 
 
 
 _FALLBACK_FONT_ROUTE_PREFIX = "https://fallback-fonts.local/"
+_BUNDLED_FALLBACK_FONTS = (
+    ("Segoe UI Symbol", "seguisym-heart.ttf"),
+    ("Microsoft YaHei", "microsoft-yahei-amp.ttf"),
+    ("Album White Heart", "album-white-heart.ttf"),
+)
 _SYSTEM_FALLBACK_FONT_CANDIDATES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     (
         "serif-times",
@@ -739,15 +744,11 @@ def fallback_font_sources() -> tuple[dict[str, str], ...]:
 
     sources: list[dict[str, str]] = [
         {
-            "family": "Segoe UI Symbol",
+            "family": family,
             "category": "priority",
-            "url": data_url(fallback_directory / "seguisym-heart.ttf"),
-        },
-        {
-            "family": "Microsoft YaHei",
-            "category": "priority",
-            "url": data_url(fallback_directory / "microsoft-yahei-amp.ttf"),
-        },
+            "url": data_url(fallback_directory / filename),
+        }
+        for family, filename in _BUNDLED_FALLBACK_FONTS
     ]
     for slug, (family, category, _path) in _system_fallback_font_registry().items():
         sources.append(
@@ -842,10 +843,7 @@ def _fallback_font_buffers() -> tuple[dict[str, Any], ...]:
     """Load bundled priority subsets plus discovered OS fallback font bytes."""
     fallback_directory = ROOT / "browser" / "fallback-fonts"
     items: list[dict[str, Any]] = []
-    for family, filename in (
-        ("Segoe UI Symbol", "seguisym-heart.ttf"),
-        ("Microsoft YaHei", "microsoft-yahei-amp.ttf"),
-    ):
+    for family, filename in _BUNDLED_FALLBACK_FONTS:
         path = fallback_directory / filename
         if path.is_file():
             items.append(
