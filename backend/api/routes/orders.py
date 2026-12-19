@@ -25,6 +25,7 @@ from backend.schemas import (
     OrderStatusRollbackRequest,
     OrderStatusUpdate,
     OrderTemplateAssociationRequest,
+    OrderTemplateHistoryBatchDeleteRequest,
     OrderTemplateHistoryRecordRequest,
     OrderTemplateHistorySetFinalRequest,
     OrderTemplateJsonUpdate,
@@ -365,6 +366,29 @@ async def delete_order_template_history(
     except ValueError as exc:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return api_success(result, message="已删除历史版本")
+
+
+@router.post(
+    "/{order_id}/history/batch-delete",
+    summary="批量删除订单历史版本",
+    description="批量删除非最终版历史记录，当前最终版不会被删除。",
+)
+async def batch_delete_order_template_histories(
+    payload: OrderTemplateHistoryBatchDeleteRequest,
+    order_id: int = Path(gt=0, description="本地订单 ID"),
+):
+    try:
+        result = await run_in_threadpool(
+            order_repository.batch_delete_template_histories,
+            order_id,
+            payload.order_number,
+            payload.history_ids,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return api_success(result, message="已批量删除历史版本")
 
 
 @router.post(

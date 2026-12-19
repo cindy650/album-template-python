@@ -176,6 +176,13 @@ class OrderTemplateHistorySetFinalRequest(BaseModel):
     order_number: str = Field(min_length=1, description="订单号")
 
 
+class OrderTemplateHistoryBatchDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_number: str = Field(min_length=1, description="订单号")
+    history_ids: list[int] = Field(min_length=1, description="待删除的历史版本 ID 列表")
+
+
 class OrderApplyFontLayoutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

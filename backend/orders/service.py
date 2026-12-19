@@ -783,7 +783,7 @@ class OrderService:
         if not isinstance(element, dict):
             return False
         obj_type = str(element.get("type") or "").strip().lower()
-        return obj_type in {"textbox", "i-text", "text"}
+        return obj_type in {"textbox", "i-text", "itext", "text"}
 
     def apply_font_layout(
         self,
@@ -809,115 +809,54 @@ class OrderService:
         size_option = matched_template.get("matched_size_option") or matched_template.get("size_template_option") or {}
         size_option_id = str(size_option.get("id") or matched_template.get("selected_size") or "").strip() or None
 
-        font_layout = None
-        if size_template_id and size_option_id:
-            try:
-                font_layout = self.catalog_repository.get_font_layout_library_template(
-                    font_layout_id,
-                    size_template_id=int(size_template_id),
-                    size_option_id=size_option_id,
-                )
-            except (LookupError, ValueError):
-                font_layout = None
-        if font_layout is None:
-            font_layout = self.catalog_repository.get_font_layout_library_template(font_layout_id)
-
+        font_layout = self.catalog_repository.get_font_layout_library_template(font_layout_id)
         raw_layers = font_layout.get("layers") if isinstance(font_layout.get("layers"), dict) else {}
+        base_non_workarea = [
+            obj for obj in (raw_layers.get("objects") or [])
+            if isinstance(obj, dict) and obj.get("id") != "workarea"
+        ]
+        # Only use size_variants belonging to THIS font_layout_id (never size_template_options.layers_json).
+        if size_template_id and size_option_id:
+            with self.catalog_repository.connect() as conn:
+                variant_row = conn.execute(
+                    """
+                    SELECT flsv.layers_json
+                    FROM font_layout_size_variants flsv
+                    JOIN size_template_options sto ON sto.id = flsv.size_template_option_id
+                    WHERE flsv.font_layout_id = ? AND sto.size_template_id = ? AND sto.size_option_id = ?
+                    LIMIT 1
+                    """,
+                    (font_layout_id, int(size_template_id), size_option_id),
+                ).fetchone()
+                if variant_row and variant_row.get("layers_json"):
+                    parsed_variant = json.loads(variant_row["layers_json"])
+                    if isinstance(parsed_variant, dict) and parsed_variant.get("objects"):
+                        raw_layers = parsed_variant
+                        base_non_workarea = [
+                            obj for obj in (raw_layers.get("objects") or [])
+                            if isinstance(obj, dict) and obj.get("id") != "workarea"
+                        ]
+        if not base_non_workarea:
+            with self.catalog_repository.connect() as conn:
+                any_variant = conn.execute(
+                    """
+                    SELECT layers_json FROM font_layout_size_variants
+                    WHERE font_layout_id = ?
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (font_layout_id,),
+                ).fetchone()
+                if any_variant and any_variant.get("layers_json"):
+                    parsed_variant = json.loads(any_variant["layers_json"])
+                    if isinstance(parsed_variant, dict) and parsed_variant.get("objects"):
+                        raw_layers = parsed_variant
         layers = {
             "objects": deepcopy(raw_layers.get("objects") or []),
             "animations": deepcopy(raw_layers.get("animations") or []),
             "styles": deepcopy(raw_layers.get("styles") or []),
             "dataSources": deepcopy(raw_layers.get("dataSources") or []),
         }
-
-        # Collect current canvas customer texts as fallback/preservation map.
-        by_id: dict[str, str] = {}
-        by_name: dict[str, str] = {}
-        by_rule: dict[str, str] = {}
-        ordered_texts: list[str] = []
-        for obj in current_objects or []:
-            if not self._is_text_object(obj):
-                continue
-            text_val = str(obj.get("text") or "")
-            ordered_texts.append(text_val)
-            obj_id = str(obj.get("id") or "").strip()
-            obj_name = str(obj.get("name") or "").strip()
-            rule_key = self._extract_rule_key(obj)
-            if obj_id:
-                by_id[obj_id] = text_val
-            if obj_name:
-                by_name[obj_name] = text_val
-            if rule_key:
-                by_rule[rule_key] = text_val
-
-        # Resolve natural-language rules against order's product_information if DeepSeek is available.
-        resolved_ids: set[str] = set()
-        deepseek_resolver = getattr(self.template_image_generator, "deepseek_resolver", None)
-        information = order.get("product_information") or {}
-        if not isinstance(information, dict):
-            information = {}
-        selected_size = size_option_id or ""
-        if (
-            deepseek_resolver is not None
-            and deepseek_resolver.enabled
-            and OrderTemplateResolver.layout_requires_deepseek(layers, selected_size)
-        ):
-            try:
-                size_options = (matched_template.get("size_spec") or {}).get("options") or []
-                deepseek_result = deepseek_resolver.resolve(
-                    information,
-                    size_options,
-                    [layers],
-                    selected_size=selected_size,
-                    selected_layout=layers,
-                )
-                returned_values = deepseek_result.get("text_values") or {}
-                rule_ids = OrderTemplateResolver.natural_rule_element_ids(layers)
-                allowed_empty_ids = {
-                    eid for eid in rule_ids
-                    if eid in returned_values
-                    and not str(returned_values.get(eid) or "").strip()
-                    and OrderTemplateResolver.rule_allows_empty(layers, eid)
-                }
-                values = {
-                    eid: returned_values[eid]
-                    for eid in rule_ids
-                    if eid in returned_values
-                    and eid not in allowed_empty_ids
-                    and str(returned_values.get(eid) or "").strip()
-                }
-                if values:
-                    OrderTemplateResolver._replace_text_values(layers, values)
-                    resolved_ids.update(values.keys())
-                if allowed_empty_ids:
-                    OrderTemplateResolver._remove_layout_elements(layers, allowed_empty_ids)
-            except Exception as exc:
-                print(f"[切换模板] DeepSeek 规则解析失败，回退到保留画布客户文字: {exc}", flush=True)
-
-        # Preserve/fallback customer text for any text object not resolved by DeepSeek.
-        text_index = 0
-        for obj in layers.get("objects") or []:
-            if not self._is_text_object(obj):
-                continue
-            obj_id = str(obj.get("id") or "").strip()
-            obj_name = str(obj.get("name") or "").strip()
-            rule_key = self._extract_rule_key(obj)
-            if obj_id not in resolved_ids and (obj_id or obj_name):
-                matched_text: str | None = None
-                if obj_id and obj_id in by_id:
-                    matched_text = by_id[obj_id]
-                elif obj_name and obj_name in by_name:
-                    matched_text = by_name[obj_name]
-                elif rule_key and rule_key in by_rule:
-                    matched_text = by_rule[rule_key]
-                elif not rule_key and text_index < len(ordered_texts):
-                    matched_text = ordered_texts[text_index]
-                if matched_text is not None:
-                    obj["text"] = matched_text
-                    content = obj.get("content")
-                    if isinstance(content, dict) and "literal" in content:
-                        content["literal"] = matched_text
-            text_index += 1
 
         return {
             "font_layout_id": int(font_layout_id),

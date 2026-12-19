@@ -1138,36 +1138,58 @@ class OrderRepository:
             ).fetchone()
             if target is None:
                 raise LookupError("未找到对应的历史版本记录")
-            was_final = bool(target.get("is_final"))
+            if bool(target.get("is_final")):
+                raise ValueError("当前最终版不可删除，请先将其他版本设为最终版")
             connection.execute(
                 "DELETE FROM order_template_histories WHERE id = ? AND order_id = ?",
                 (history_id, order_id),
             )
-            if was_final:
-                fallback = connection.execute(
-                    "SELECT * FROM order_template_histories WHERE order_id = ? ORDER BY id DESC LIMIT 1",
-                    (order_id,),
-                ).fetchone()
-                if fallback is not None:
-                    connection.execute(
-                        "UPDATE order_template_histories SET is_final = 1 WHERE id = ?",
-                        (fallback["id"],),
-                    )
-                    connection.execute(
-                        """
-                        UPDATE orders
-                        SET resolved_layers_json = ?, updated_at = ?
-                        WHERE id = ? AND order_number = ?
-                        """,
-                        (
-                            fallback["template_json"],
-                            utc_now(),
-                            order_id,
-                            normalized_order_number,
-                        ),
-                    )
             connection.commit()
         return {
+            "order": self.get(order_id),
+            "histories": self.list_template_histories(order_id, normalized_order_number),
+        }
+
+    def batch_delete_template_histories(
+        self,
+        order_id: int,
+        order_number: str,
+        history_ids: list[int],
+    ) -> dict[str, Any]:
+        """Batch delete non-final history snapshots for an order."""
+        normalized_order_number = str(order_number or "").strip()
+        if not normalized_order_number:
+            raise ValueError("订单号不能为空")
+        clean_ids = sorted({int(item) for item in (history_ids or []) if int(item) > 0})
+        if not clean_ids:
+            raise ValueError("请选择要删除的历史版本")
+        with self._lock, self.connect() as connection:
+            self._ensure_history_table(connection)
+            existing = connection.execute(
+                "SELECT id FROM orders WHERE id = ? AND order_number = ? LIMIT 1",
+                (order_id, normalized_order_number),
+            ).fetchone()
+            if existing is None:
+                raise LookupError("订单 ID 与订单号不匹配，未找到对应订单")
+            placeholders = ", ".join("?" for _ in clean_ids)
+            count_row = connection.execute(
+                f"""
+                SELECT COUNT(*) AS cnt FROM order_template_histories
+                WHERE order_id = ? AND is_final = 0 AND id IN ({placeholders})
+                """,
+                (order_id, *clean_ids),
+            ).fetchone()
+            deleted_count = int((count_row or {}).get("cnt") or 0)
+            connection.execute(
+                f"""
+                DELETE FROM order_template_histories
+                WHERE order_id = ? AND is_final = 0 AND id IN ({placeholders})
+                """,
+                (order_id, *clean_ids),
+            )
+            connection.commit()
+        return {
+            "deleted_count": int(deleted_count or 0),
             "order": self.get(order_id),
             "histories": self.list_template_histories(order_id, normalized_order_number),
         }
