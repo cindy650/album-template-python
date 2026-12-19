@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from contextlib import contextmanager
+import hashlib
 from typing import Any
 import json
 import re
@@ -116,6 +117,7 @@ class OrderRepository:
     def __init__(self, database_url):
         self.database_url = database_url
         self._lock = Lock()
+        self._history_table_ensured = False
         self.initialize()
 
     @contextmanager
@@ -318,6 +320,21 @@ class OrderRepository:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE(order_id, artifact_type, file_format)
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS order_template_histories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_id INTEGER NOT NULL,
+                    content_hash VARCHAR(64) NOT NULL,
+                    template_json TEXT NOT NULL,
+                    thumbnail TEXT,
+                    source_action VARCHAR(32) NOT NULL DEFAULT 'save',
+                    template_name VARCHAR(255),
+                    is_final INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
                 )
                 """
             )
@@ -749,22 +766,184 @@ class OrderRepository:
             connection.commit()
         return True
 
+    def _ensure_history_table(self, connection) -> None:
+        if self._history_table_ensured:
+            return
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS order_template_histories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id INTEGER NOT NULL,
+                content_hash VARCHAR(64) NOT NULL,
+                template_json TEXT NOT NULL,
+                thumbnail TEXT,
+                source_action VARCHAR(32) NOT NULL DEFAULT 'save',
+                template_name VARCHAR(255),
+                is_final INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        self._history_table_ensured = True
+
+    @staticmethod
+    def _canonical_template_hash(template_json: dict[str, Any]) -> str:
+        """Compute a deterministic SHA-256 hash of the editable canvas layers."""
+        nested = template_json.get("layers")
+        nested_dict = nested if isinstance(nested, dict) else {}
+        objects = template_json.get("objects")
+        if not isinstance(objects, list):
+            objects = nested_dict.get("objects") if isinstance(nested_dict.get("objects"), list) else []
+        animations = template_json.get("animations")
+        if not isinstance(animations, list):
+            animations = nested_dict.get("animations") if isinstance(nested_dict.get("animations"), list) else []
+        styles = template_json.get("styles")
+        if not isinstance(styles, list):
+            styles = nested_dict.get("styles") if isinstance(nested_dict.get("styles"), list) else []
+        data_sources = template_json.get("dataSources")
+        if not isinstance(data_sources, list):
+            data_sources = nested_dict.get("dataSources") if isinstance(nested_dict.get("dataSources"), list) else []
+        canonical = {
+            "objects": objects,
+            "animations": animations,
+            "styles": styles,
+            "dataSources": data_sources,
+        }
+        serialized = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+    def _history_row_to_dict(self, row: dict[str, Any], include_template_json: bool = True) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "id": int(row["id"]),
+            "order_id": int(row["order_id"]),
+            "content_hash": row["content_hash"],
+            "source_action": row.get("source_action") or "save",
+            "template_name": row.get("template_name"),
+            "thumbnail": row.get("thumbnail"),
+            "is_final": bool(row.get("is_final")),
+            "created_at": row["created_at"],
+        }
+        if include_template_json:
+            item["template_json"] = self._decode_json_object(row.get("template_json"))
+        return item
+
+    def _upsert_history_in_tx(
+        self,
+        connection,
+        order_id: int,
+        template_json: dict[str, Any],
+        source_action: str,
+        thumbnail: str | None = None,
+        set_final: bool = False,
+        template_name: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Insert a history snapshot unless the latest snapshot has the exact same content hash."""
+        content_hash = self._canonical_template_hash(template_json)
+        latest = connection.execute(
+            """
+            SELECT * FROM order_template_histories
+            WHERE order_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (order_id,),
+        ).fetchone()
+        if latest is not None and latest.get("content_hash") == content_hash:
+            if set_final:
+                connection.execute(
+                    "UPDATE order_template_histories SET is_final = 0 WHERE order_id = ?",
+                    (order_id,),
+                )
+                connection.execute(
+                    "UPDATE order_template_histories SET is_final = 1 WHERE id = ?",
+                    (latest["id"],),
+                )
+                latest["is_final"] = 1
+            if thumbnail and not latest.get("thumbnail"):
+                connection.execute(
+                    "UPDATE order_template_histories SET thumbnail = ? WHERE id = ?",
+                    (thumbnail, latest["id"]),
+                )
+                latest["thumbnail"] = thumbnail
+            return self._history_row_to_dict(latest), False
+
+        if set_final:
+            connection.execute(
+                "UPDATE order_template_histories SET is_final = 0 WHERE order_id = ?",
+                (order_id,),
+            )
+        now = utc_now()
+        cursor = connection.execute(
+            """
+            INSERT INTO order_template_histories
+                (order_id, content_hash, template_json, thumbnail, source_action, template_name, is_final, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                order_id,
+                content_hash,
+                json.dumps(template_json, ensure_ascii=False),
+                thumbnail,
+                source_action,
+                template_name,
+                1 if set_final else 0,
+                now,
+            ),
+        )
+        created_id = cursor.lastrowid
+        row = connection.execute(
+            "SELECT * FROM order_template_histories WHERE id = ?",
+            (created_id,),
+        ).fetchone()
+        return self._history_row_to_dict(row), True
+
+    def _seed_initial_history_if_empty(
+        self,
+        connection,
+        order_id: int,
+        resolved_layers_json: Any,
+    ) -> None:
+        count_row = connection.execute(
+            "SELECT COUNT(*) AS cnt FROM order_template_histories WHERE order_id = ?",
+            (order_id,),
+        ).fetchone()
+        if count_row and int(count_row.get("cnt") or 0) > 0:
+            return
+        initial_doc = self._decode_json_object(resolved_layers_json)
+        nested = initial_doc.get("layers") if isinstance(initial_doc.get("layers"), dict) else {}
+        has_objects = bool(
+            (isinstance(initial_doc.get("objects"), list) and initial_doc.get("objects"))
+            or (isinstance(nested.get("objects"), list) and nested.get("objects"))
+        )
+        if has_objects:
+            self._upsert_history_in_tx(
+                connection,
+                order_id=order_id,
+                template_json=initial_doc,
+                source_action="initial",
+                thumbnail=None,
+                set_final=True,
+            )
+
     def save_template_json(
         self,
         order_id: int,
         order_number: str,
         template_json: dict[str, Any],
+        thumbnail: str | None = None,
+        template_name: str | None = None,
     ):
-        """Save the frontend-editable Fabric document on an order."""
+        """Save the frontend-editable Fabric document on an order and record a final history snapshot."""
         normalized_order_number = str(order_number or "").strip()
         if not normalized_order_number:
             raise ValueError("订单号不能为空")
         if not isinstance(template_json, dict):
             raise ValueError("template_json 必须是对象")
         with self._lock, self.connect() as connection:
+            self._ensure_history_table(connection)
             existing = connection.execute(
                 """
-                SELECT id FROM orders
+                SELECT id, resolved_layers_json FROM orders
                 WHERE id = ? AND order_number = ?
                 LIMIT 1
                 """,
@@ -772,6 +951,7 @@ class OrderRepository:
             ).fetchone()
             if existing is None:
                 raise LookupError("订单 ID 与订单号不匹配，未找到对应订单")
+            self._seed_initial_history_if_empty(connection, order_id, existing.get("resolved_layers_json"))
             connection.execute(
                 """
                 UPDATE orders
@@ -785,8 +965,212 @@ class OrderRepository:
                     normalized_order_number,
                 ),
             )
+            self._upsert_history_in_tx(
+                connection,
+                order_id=order_id,
+                template_json=template_json,
+                source_action="save",
+                thumbnail=thumbnail,
+                set_final=True,
+                template_name=template_name,
+            )
             connection.commit()
         return self.get(order_id)
+
+    def record_template_history(
+        self,
+        order_id: int,
+        order_number: str,
+        template_json: dict[str, Any],
+        source_action: str = "export_png",
+        thumbnail: str | None = None,
+        template_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Record a non-duplicate template history entry (e.g., on export) and set it as final."""
+        normalized_order_number = str(order_number or "").strip()
+        if not normalized_order_number:
+            raise ValueError("订单号不能为空")
+        if not isinstance(template_json, dict):
+            raise ValueError("template_json 必须是对象")
+        with self._lock, self.connect() as connection:
+            self._ensure_history_table(connection)
+            existing = connection.execute(
+                "SELECT id, resolved_layers_json FROM orders WHERE id = ? AND order_number = ? LIMIT 1",
+                (order_id, normalized_order_number),
+            ).fetchone()
+            if existing is None:
+                raise LookupError("订单 ID 与订单号不匹配，未找到对应订单")
+            self._seed_initial_history_if_empty(connection, order_id, existing.get("resolved_layers_json"))
+            connection.execute(
+                """
+                UPDATE orders
+                SET resolved_layers_json = ?, updated_at = ?
+                WHERE id = ? AND order_number = ?
+                """,
+                (
+                    json.dumps(template_json, ensure_ascii=False),
+                    utc_now(),
+                    order_id,
+                    normalized_order_number,
+                ),
+            )
+            item, created = self._upsert_history_in_tx(
+                connection,
+                order_id=order_id,
+                template_json=template_json,
+                source_action=source_action or "export",
+                thumbnail=thumbnail,
+                set_final=True,
+                template_name=template_name,
+            )
+            connection.commit()
+        return {"item": item, "created": created}
+
+    def list_template_histories(
+        self,
+        order_id: int,
+        order_number: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List all saved/exported template history snapshots for an order (newest first)."""
+        with self._lock, self.connect() as connection:
+            self._ensure_history_table(connection)
+            if order_number:
+                existing = connection.execute(
+                    "SELECT id, resolved_layers_json FROM orders WHERE id = ? AND order_number = ? LIMIT 1",
+                    (order_id, str(order_number).strip()),
+                ).fetchone()
+            else:
+                existing = connection.execute(
+                    "SELECT id, resolved_layers_json FROM orders WHERE id = ? LIMIT 1",
+                    (order_id,),
+                ).fetchone()
+            if existing is None:
+                raise LookupError("未找到对应订单")
+            self._seed_initial_history_if_empty(connection, order_id, existing.get("resolved_layers_json"))
+            connection.commit()
+            rows = connection.execute(
+                """
+                SELECT * FROM order_template_histories
+                WHERE order_id = ?
+                ORDER BY id DESC
+                """,
+                (order_id,),
+            ).fetchall()
+        return [self._history_row_to_dict(row) for row in rows]
+
+    def set_final_template_history(
+        self,
+        order_id: int,
+        order_number: str,
+        history_id: int,
+    ) -> dict[str, Any]:
+        """Mark one history snapshot as the order's final version and apply it to resolved_layers_json."""
+        normalized_order_number = str(order_number or "").strip()
+        if not normalized_order_number:
+            raise ValueError("订单号不能为空")
+        with self._lock, self.connect() as connection:
+            self._ensure_history_table(connection)
+            existing = connection.execute(
+                "SELECT id, resolved_layers_json FROM orders WHERE id = ? AND order_number = ? LIMIT 1",
+                (order_id, normalized_order_number),
+            ).fetchone()
+            if existing is None:
+                raise LookupError("订单 ID 与订单号不匹配，未找到对应订单")
+            self._seed_initial_history_if_empty(connection, order_id, existing.get("resolved_layers_json"))
+            target = connection.execute(
+                """
+                SELECT * FROM order_template_histories
+                WHERE id = ? AND order_id = ?
+                LIMIT 1
+                """,
+                (history_id, order_id),
+            ).fetchone()
+            if target is None:
+                raise LookupError("未找到对应的历史版本记录")
+            connection.execute(
+                "UPDATE order_template_histories SET is_final = 0 WHERE order_id = ?",
+                (order_id,),
+            )
+            connection.execute(
+                "UPDATE order_template_histories SET is_final = 1 WHERE id = ?",
+                (history_id,),
+            )
+            connection.execute(
+                """
+                UPDATE orders
+                SET resolved_layers_json = ?, updated_at = ?
+                WHERE id = ? AND order_number = ?
+                """,
+                (
+                    target["template_json"],
+                    utc_now(),
+                    order_id,
+                    normalized_order_number,
+                ),
+            )
+            connection.commit()
+        return {
+            "order": self.get(order_id),
+            "histories": self.list_template_histories(order_id, normalized_order_number),
+        }
+
+    def delete_template_history(
+        self,
+        order_id: int,
+        order_number: str,
+        history_id: int,
+    ) -> dict[str, Any]:
+        """Delete one history snapshot; if it was final, promote the newest remaining snapshot."""
+        normalized_order_number = str(order_number or "").strip()
+        if not normalized_order_number:
+            raise ValueError("订单号不能为空")
+        with self._lock, self.connect() as connection:
+            self._ensure_history_table(connection)
+            existing = connection.execute(
+                "SELECT id FROM orders WHERE id = ? AND order_number = ? LIMIT 1",
+                (order_id, normalized_order_number),
+            ).fetchone()
+            if existing is None:
+                raise LookupError("订单 ID 与订单号不匹配，未找到对应订单")
+            target = connection.execute(
+                "SELECT * FROM order_template_histories WHERE id = ? AND order_id = ? LIMIT 1",
+                (history_id, order_id),
+            ).fetchone()
+            if target is None:
+                raise LookupError("未找到对应的历史版本记录")
+            was_final = bool(target.get("is_final"))
+            connection.execute(
+                "DELETE FROM order_template_histories WHERE id = ? AND order_id = ?",
+                (history_id, order_id),
+            )
+            if was_final:
+                fallback = connection.execute(
+                    "SELECT * FROM order_template_histories WHERE order_id = ? ORDER BY id DESC LIMIT 1",
+                    (order_id,),
+                ).fetchone()
+                if fallback is not None:
+                    connection.execute(
+                        "UPDATE order_template_histories SET is_final = 1 WHERE id = ?",
+                        (fallback["id"],),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE orders
+                        SET resolved_layers_json = ?, updated_at = ?
+                        WHERE id = ? AND order_number = ?
+                        """,
+                        (
+                            fallback["template_json"],
+                            utc_now(),
+                            order_id,
+                            normalized_order_number,
+                        ),
+                    )
+            connection.commit()
+        return {
+            "order": self.get(order_id),
+            "histories": self.list_template_histories(order_id, normalized_order_number),
+        }
 
     def save_artifact(self, order_id: int, artifact: dict[str, Any]):
         """Upsert one generated order file and its OSS result."""
@@ -827,6 +1211,7 @@ class OrderRepository:
     def delete_artifacts_by_type(self, order_id: int, artifact_type: str) -> int:
         """Delete obsolete artifact records for one order and artifact type."""
         with self._lock, self.connect() as connection:
+            self._ensure_history_table(connection)
             existing = connection.execute(
                 "SELECT COUNT(*) AS count FROM order_artifacts "
                 "WHERE order_id = ? AND artifact_type = ?",
@@ -853,6 +1238,7 @@ class OrderRepository:
         target_status = self._validate_status(target_status)
         now = utc_now()
         with self._lock, self.connect() as connection:
+            self._ensure_history_table(connection)
             existing = connection.execute(
                 """
                 SELECT id, status, shop_id FROM orders
@@ -1980,6 +2366,7 @@ class OrderRepository:
         status = self._validate_status(status)
         now = utc_now()
         with self._lock, self.connect() as connection:
+            self._ensure_history_table(connection)
             existing = connection.execute(
                 "SELECT id, shop_id FROM orders WHERE id = ?",
                 (order_id,),
@@ -2218,6 +2605,7 @@ class OrderRepository:
         if not normalized_order_number:
             raise ValueError("订单号不能为空")
         with self._lock, self.connect() as connection:
+            self._ensure_history_table(connection)
             existing = connection.execute(
                 """
                 SELECT id, shop, shop_name, product, product_information,
@@ -2289,6 +2677,7 @@ class OrderRepository:
             raise ValueError("订单号不能为空")
         now = utc_now()
         with self._lock, self.connect() as connection:
+            self._ensure_history_table(connection)
             existing = connection.execute(
                 """
                 SELECT id, status, shop_id FROM orders
@@ -2394,9 +2783,10 @@ class OrderRepository:
         if not normalized_order_number:
             raise ValueError("订单号不能为空")
         with self._lock, self.connect() as connection:
+            self._ensure_history_table(connection)
             existing = connection.execute(
                 """
-                SELECT id FROM orders
+                SELECT id, resolved_layers_json FROM orders
                 WHERE id = ? AND order_number = ?
                 LIMIT 1
                 """,
@@ -2404,6 +2794,7 @@ class OrderRepository:
             ).fetchone()
             if existing is None:
                 raise LookupError("订单 ID 与订单号不匹配，未找到对应订单")
+            self._seed_initial_history_if_empty(connection, order_id, existing.get("resolved_layers_json"))
             connection.execute(
                 """
                 UPDATE orders

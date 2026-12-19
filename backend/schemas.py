@@ -156,6 +156,35 @@ class OrderTemplateJsonUpdate(BaseModel):
     template_json: dict[str, Any] = Field(
         description="前端编辑后的完整订单模板 JSON，按原值保存",
     )
+    thumbnail: str | None = Field(default=None, description="可选画布缩略图 DataURL")
+    template_name: str | None = Field(default=None, description="可选模板名称")
+
+
+class OrderTemplateHistoryRecordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_number: str = Field(min_length=1, description="订单号")
+    template_json: dict[str, Any] = Field(description="当前画布模板 JSON")
+    source_action: str = Field(default="export_png", description="触发来源，例如 export_png / export_svg")
+    thumbnail: str | None = Field(default=None, description="可选画布缩略图 DataURL")
+    template_name: str | None = Field(default=None, description="可选模板名称")
+
+
+class OrderTemplateHistorySetFinalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_number: str = Field(min_length=1, description="订单号")
+
+
+class OrderApplyFontLayoutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_number: str = Field(min_length=1, description="订单号")
+    font_layout_id: int = Field(gt=0, description="目标字体布局模板 ID")
+    current_objects: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="当前画布上的图层对象，用于在规则未覆盖时保留客户文字",
+    )
 
 
 class OrderTemplateAssociationRequest(BaseModel):

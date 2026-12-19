@@ -17,6 +17,7 @@ from backend.context import (
 from backend.responses import api_success
 from backend.templates.exporter import stream_and_close
 from backend.schemas import (
+    OrderApplyFontLayoutRequest,
     OrderAutoAssociateRequest,
     OrderData,
     OrderPrintImageRequest,
@@ -24,6 +25,8 @@ from backend.schemas import (
     OrderStatusRollbackRequest,
     OrderStatusUpdate,
     OrderTemplateAssociationRequest,
+    OrderTemplateHistoryRecordRequest,
+    OrderTemplateHistorySetFinalRequest,
     OrderTemplateJsonUpdate,
     ParseOrderRequest,
 )
@@ -254,6 +257,8 @@ async def save_order_template_json(
             order_id,
             payload.order_number,
             payload.template_json,
+            payload.thumbnail,
+            payload.template_name,
         )
     except LookupError as exc:
         raise HTTPException(
@@ -266,6 +271,124 @@ async def save_order_template_json(
             detail=str(exc),
         ) from exc
     return api_success(result, message="订单模板 JSON 保存成功")
+
+
+@router.get(
+    "/{order_id}/history",
+    summary="查询订单模板历史版本列表",
+    description="返回订单保存或导出时记录的历史版本列表（含缩略图、时间、来源和最终版标记）。",
+)
+async def list_order_template_histories(
+    order_id: int = Path(gt=0, description="本地订单 ID"),
+    order_number: str | None = Query(default=None, description="可选订单号校验"),
+):
+    try:
+        result = await run_in_threadpool(
+            order_repository.list_template_histories,
+            order_id,
+            order_number,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return api_success(result, message="订单历史版本查询成功")
+
+
+@router.post(
+    "/{order_id}/history",
+    summary="记录订单模板历史版本",
+    description="在导出等操作时记录当前画布快照；若内容与最近一条历史一致则自动去重。",
+)
+async def record_order_template_history(
+    payload: OrderTemplateHistoryRecordRequest,
+    order_id: int = Path(gt=0, description="本地订单 ID"),
+):
+    try:
+        result = await run_in_threadpool(
+            order_repository.record_template_history,
+            order_id,
+            payload.order_number,
+            payload.template_json,
+            payload.source_action,
+            payload.thumbnail,
+            payload.template_name,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return api_success(result, message="订单历史版本已记录" if result.get("created") else "内容未变化，跳过重复记录")
+
+
+@router.post(
+    "/{order_id}/history/{history_id}/set-final",
+    summary="将历史版本设为订单最终版",
+    description="将指定历史版本标记为最终版，并同步写回订单当前生效模板供后续下载/生产使用。",
+)
+async def set_final_order_template_history(
+    payload: OrderTemplateHistorySetFinalRequest,
+    order_id: int = Path(gt=0, description="本地订单 ID"),
+    history_id: int = Path(gt=0, description="历史版本 ID"),
+):
+    try:
+        result = await run_in_threadpool(
+            order_repository.set_final_template_history,
+            order_id,
+            payload.order_number,
+            history_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return api_success(result, message="已设为订单最终版")
+
+
+@router.delete(
+    "/{order_id}/history/{history_id}",
+    summary="删除订单历史版本",
+    description="删除指定的历史版本；若删除的是当前最终版，会自动将最新保留的版本设为最终版。",
+)
+async def delete_order_template_history(
+    order_id: int = Path(gt=0, description="本地订单 ID"),
+    history_id: int = Path(gt=0, description="历史版本 ID"),
+    order_number: str = Query(min_length=1, description="订单号校验"),
+):
+    try:
+        result = await run_in_threadpool(
+            order_repository.delete_template_history,
+            order_id,
+            order_number,
+            history_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return api_success(result, message="已删除历史版本")
+
+
+@router.post(
+    "/{order_id}/apply-font-layout",
+    summary="切换订单套用的店铺模板（保留客户信息）",
+    description="在不覆盖订单主记录的前提下，按目标模板样式与字体重构画布图层并保留当前订单客户文字。",
+)
+async def apply_order_font_layout(
+    payload: OrderApplyFontLayoutRequest,
+    order_id: int = Path(gt=0, description="本地订单 ID"),
+):
+    try:
+        result = await run_in_threadpool(
+            order_service.apply_font_layout,
+            order_id,
+            payload.order_number,
+            payload.font_layout_id,
+            payload.current_objects,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return api_success(result, message="已切换模板并保留客户信息")
 
 
 @router.put(
