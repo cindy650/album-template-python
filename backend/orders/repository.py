@@ -1026,6 +1026,41 @@ class OrderRepository:
             connection.commit()
         return {"item": item, "created": created}
 
+    def backfill_history_thumbnail(
+        self,
+        order_id: int,
+        order_number: str,
+        template_json: dict[str, Any],
+        thumbnail: str | None,
+    ) -> dict[str, Any]:
+        """Seed initial history if empty and backfill missing thumbnail without creating new rows or changing final."""
+        normalized_order_number = str(order_number or "").strip()
+        if not normalized_order_number or not thumbnail:
+            return {"updated": False}
+        if not isinstance(template_json, dict):
+            return {"updated": False}
+        with self._lock, self.connect() as connection:
+            self._ensure_history_table(connection)
+            existing = connection.execute(
+                "SELECT id, resolved_layers_json FROM orders WHERE id = ? AND order_number = ? LIMIT 1",
+                (order_id, normalized_order_number),
+            ).fetchone()
+            if existing is None:
+                return {"updated": False}
+            self._seed_initial_history_if_empty(connection, order_id, existing.get("resolved_layers_json"))
+            content_hash = self._canonical_template_hash(template_json)
+            connection.execute(
+                """
+                UPDATE order_template_histories
+                SET thumbnail = ?
+                WHERE order_id = ? AND content_hash = ?
+                  AND (thumbnail IS NULL OR thumbnail = '' OR source_action = 'initial')
+                """,
+                (thumbnail, order_id, content_hash),
+            )
+            connection.commit()
+        return {"updated": True}
+
     def list_template_histories(
         self,
         order_id: int,

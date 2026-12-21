@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+import base64
+from functools import lru_cache
+import importlib.util
+from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Response, status
+import fitz
 from starlette.concurrency import run_in_threadpool
 
 from backend.context import image_map_renderer
-from backend.schemas import ImageMapExportRequest, ImageMapRenderRequest
+from backend.schemas import (
+    ImageMapExportRequest,
+    ImageMapMissingGlyphCheckRequest,
+    ImageMapRenderRequest,
+    ImageMapTraceGlyphsRequest,
+)
 
 
 router = APIRouter(prefix="/image-map", tags=["图像映射渲染"])
@@ -141,3 +152,147 @@ def _reject_local_resource_paths(document: Any) -> None:
     for value in document.values():
         if isinstance(value, (dict, list)):
             _reject_local_resource_paths(value)
+
+
+_FONT_CHECK_CACHE_LOCK = Lock()
+_FONT_CHECK_RESOURCE_LOADER = None
+
+
+def _get_renderer_python_module(module_name: str, filename: str):
+    module_path = image_map_renderer.renderer_dir / "python" / filename
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"无法加载渲染辅助模块：{module_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@lru_cache(maxsize=1)
+def _load_glyph_vectorizer():
+    return _get_renderer_python_module("image_map_glyph_vectorizer", "glyph_vectorizer.py")
+
+
+@lru_cache(maxsize=1)
+def _load_render_module():
+    return _get_renderer_python_module("image_map_render_helper", "render.py")
+
+
+@lru_cache(maxsize=128)
+def _cached_fitz_font_for_bytes(font_bytes: bytes) -> fitz.Font:
+    return fitz.Font(fontbuffer=font_bytes)
+
+
+def _load_font_bytes_for_glyph_check(font_url: str, font_family: str) -> bytes:
+    global _FONT_CHECK_RESOURCE_LOADER
+    normalized = font_url.strip()
+    if normalized.startswith("data:") and "," in normalized:
+        encoded = normalized.split(",", 1)[1]
+        raw = base64.b64decode(encoded)
+    elif normalized.lower().startswith(("http://", "https://")):
+        render_mod = _load_render_module()
+        with _FONT_CHECK_CACHE_LOCK:
+            if _FONT_CHECK_RESOURCE_LOADER is None:
+                _FONT_CHECK_RESOURCE_LOADER = render_mod.ResourceLoader(
+                    retry_attempts=2,
+                    retry_delay_seconds=0.5,
+                    cache_max_bytes=64 * 1024 * 1024,
+                )
+            raw, _mime = _FONT_CHECK_RESOURCE_LOADER.load(
+                normalized,
+                resource_kind="字体",
+                label=font_family,
+            )
+    else:
+        raise ValueError("fontUrl 只允许 HTTP(S) 或 data URL")
+    render_mod = _load_render_module()
+    return render_mod.normalize_browser_font(raw)
+
+
+def _check_missing_glyphs_sync(items: list[dict[str, str]]) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    for item in items:
+        font_family = str(item.get("font_family") or "").strip()
+        font_url = str(item.get("font_url") or "").strip()
+        chars = str(item.get("chars") or "")
+        if not font_url or not chars:
+            results.append(
+                {
+                    "font_family": font_family,
+                    "font_url": font_url,
+                    "missing_chars": [],
+                }
+            )
+            continue
+        raw_bytes = _load_font_bytes_for_glyph_check(font_url, font_family)
+        font = _cached_fitz_font_for_bytes(raw_bytes)
+        missing: list[str] = []
+        seen: set[str] = set()
+        for ch in chars:
+            if ch.isspace() or ch in seen:
+                continue
+            seen.add(ch)
+            cp = ord(ch)
+            # Ignore zero-width / variation selector control characters
+            if cp in (0x200B, 0x200C, 0x200D, 0xFE0E, 0xFE0F, 0xFEFF):
+                continue
+            if not font.has_glyph(cp):
+                missing.append(ch)
+        results.append(
+            {
+                "font_family": font_family,
+                "font_url": font_url,
+                "missing_chars": missing,
+            }
+        )
+    return results
+
+
+@router.post(
+    "/check-missing-glyphs",
+    summary="检测文本中主字体缺失的字符",
+    description="基于服务端缓存的字体文件检测指定文本中哪些字符在主字体中缺失，供编辑器按当前操作人浏览器精确抓取缺字轮廓。",
+)
+async def check_missing_glyphs(payload: ImageMapMissingGlyphCheckRequest):
+    raw_items: list[dict[str, str]] = []
+    for item in payload.items:
+        url = item.font_url.strip()
+        lower = url.lower()
+        if not lower.startswith(("http://", "https://", "data:")):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="fontUrl 只允许 HTTP(S) 或 data URL，不能读取服务器本地路径",
+            )
+        raw_items.append(
+            {
+                "font_family": item.font_family,
+                "font_url": url,
+                "chars": item.chars,
+            }
+        )
+    try:
+        results = await run_in_threadpool(_check_missing_glyphs_sync, raw_items)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"缺字检测失败：{exc}") from exc
+    return {"results": results}
+
+
+@router.post(
+    "/trace-glyphs",
+    summary="将浏览器高分辨率缺字截图矢量化为 SVG 路径",
+    description="将编辑器在当前用户浏览器中截取的高分辨率缺字透明位图转换为平滑矢量 SVG 路径（归一化 1000 UPM），供无头浏览器与转曲 SVG 100% 复现用户预览效果。",
+)
+async def trace_glyphs(payload: ImageMapTraceGlyphsRequest):
+    if not payload.items:
+        return {"glyphs": []}
+    vectorizer = _load_glyph_vectorizer()
+    raw_items = [item.model_dump() for item in payload.items]
+    try:
+        glyphs = await run_in_threadpool(vectorizer.trace_glyph_batch, raw_items)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"缺字矢量化失败：{exc}") from exc
+    return {"glyphs": glyphs}

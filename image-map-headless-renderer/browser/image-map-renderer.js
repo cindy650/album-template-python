@@ -15,6 +15,9 @@
 
   installLinesSupport();
   installTextWordSpacingSupport();
+  installCapturedFallbackGlyphSupport();
+
+  let tagCapturedGlyphsInSvg = false;
 
   global.ImageMapHeadlessRenderer = Object.freeze({
     render,
@@ -853,12 +856,37 @@
   async function buildTextToSvg(canvas, workarea, bounds, objects, renderOptions = {}) {
     const exporter = global.ImageMapEditorSvgExport;
     if (!exporter?.exportTextToSvg) throw new Error('编辑器 text-to-svg 导出模块未加载');
-    return exporter.exportTextToSvg(exportOptions(canvas, workarea, bounds, objects, true, renderOptions));
+    tagCapturedGlyphsInSvg = Boolean(renderOptions.deferTextToServer);
+    try {
+      return await exporter.exportTextToSvg(exportOptions(canvas, workarea, bounds, objects, true, renderOptions));
+    } finally {
+      tagCapturedGlyphsInSvg = false;
+    }
+  }
+
+  function attachCapturedFallbackGlyphs(object, serialized) {
+    if (!object || !serialized || typeof serialized !== 'object') return;
+    if (serialized.capturedFallbackGlyphs && typeof serialized.capturedFallbackGlyphs === 'object') {
+      object.capturedFallbackGlyphs = serialized.capturedFallbackGlyphs;
+    }
+    if (typeof object.getObjects === 'function' && Array.isArray(serialized.objects)) {
+      const children = object.getObjects();
+      children.forEach((child, index) => {
+        const match = serialized.objects.find(item => item?.id != null && item.id === child.id)
+          || serialized.objects[index];
+        attachCapturedFallbackGlyphs(child, match);
+      });
+    }
   }
 
   async function createObject(serialized, warnings) {
     const type = normalizeType(serialized.type);
-    if (type === 'textbox') return createNoWrapText(serialized);
+    if (type === 'textbox') {
+      const obj = createNoWrapText(serialized);
+      attachCapturedFallbackGlyphs(obj, serialized);
+      obj.initDimensions?.();
+      return obj;
+    }
     if (type === 'svg') return createSvg(serialized);
     if (type === 'arrow') return createArrow(serialized);
     if (type === 'cube') return createCube(serialized);
@@ -870,7 +898,10 @@
     try {
       const objects = await fabric.util.enlivenObjects([serialized]);
       if (!objects.length) throw new Error('Fabric 未返回对象');
-      return objects[0];
+      const obj = objects[0];
+      attachCapturedFallbackGlyphs(obj, serialized);
+      obj.initDimensions?.();
+      return obj;
     } catch (error) {
       throw new Error(`无法还原对象 ${serialized.id || '<无 id>'} (${serialized.type || '未知类型'}): ${error.message}`);
     }
@@ -1200,6 +1231,196 @@
       }
     };
     prototype.wordSpacingPatchInstalled = true;
+  }
+
+  function normalizeCapturedFamily(value) {
+    const first = String(value || '').split(',')[0].trim();
+    return first.replace(/^['"]|['"]$/g, '').trim().toLowerCase();
+  }
+
+  function normalizeCapturedWeight(value) {
+    const raw = String(value || '').trim().toLowerCase();
+    if (!raw || raw === 'normal' || raw === '400') return 'normal';
+    if (raw === 'bold' || raw === 'bolder') return 'bold';
+    const num = Number.parseFloat(raw);
+    if (Number.isFinite(num)) return num >= 600 ? 'bold' : 'normal';
+    return raw;
+  }
+
+  function normalizeCapturedStyle(value) {
+    const raw = String(value || '').trim().toLowerCase();
+    return raw === 'italic' || raw === 'oblique' ? 'italic' : 'normal';
+  }
+
+  function buildCapturedGlyphKey(family, weight, style, ch) {
+    return `${normalizeCapturedFamily(family)}|${normalizeCapturedWeight(weight)}|${normalizeCapturedStyle(style)}|${ch}`;
+  }
+
+  function getCapturedGlyphLookup(textObj) {
+    const raw = textObj?.capturedFallbackGlyphs;
+    if (!raw || typeof raw !== 'object') return null;
+    if (textObj.__capturedGlyphIndexSource === raw && textObj.__capturedGlyphIndex) {
+      return textObj.__capturedGlyphIndex;
+    }
+    const index = new Map();
+    for (const [rawKey, value] of Object.entries(raw)) {
+      if (!value || typeof value !== 'object' || typeof value.d !== 'string' || !value.d.trim()) continue;
+      const parts = rawKey.split('|');
+      let canonicalKey = rawKey;
+      if (parts.length >= 4) {
+        const ch = parts.slice(3).join('|');
+        canonicalKey = buildCapturedGlyphKey(parts[0], parts[1], parts[2], ch);
+      }
+      index.set(canonicalKey, {
+        key: canonicalKey,
+        d: value.d,
+        advance: Number(value.advance) || 0,
+        unitsPerEm: Number(value.unitsPerEm) || 1000,
+      });
+    }
+    textObj.__capturedGlyphIndexSource = raw;
+    textObj.__capturedGlyphIndex = index;
+    return index.size ? index : null;
+  }
+
+  function resolveCapturedGlyph(textObj, ch, styleDecl) {
+    if (!ch || ch.length === 0) return null;
+    const index = getCapturedGlyphLookup(textObj);
+    if (!index) return null;
+    const fam = styleDecl?.fontFamily ?? textObj.fontFamily;
+    const weight = styleDecl?.fontWeight ?? textObj.fontWeight;
+    const style = styleDecl?.fontStyle ?? textObj.fontStyle;
+    const key = buildCapturedGlyphKey(fam, weight, style, ch);
+    return index.get(key) || null;
+  }
+
+  function escapeXmlAttr(value) {
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  function installCapturedFallbackGlyphSupport() {
+    const prototype = fabric.FabricText?.prototype;
+    if (!prototype || prototype.capturedFallbackGlyphPatchInstalled) return;
+    const origMeasureChar = prototype._measureChar;
+    const origRenderChars = prototype._renderChars;
+    const origRenderChar = prototype._renderChar;
+    const origSetSVGTextLineText = prototype._setSVGTextLineText;
+    const origCreateTextCharSpan = prototype._createTextCharSpan;
+
+    prototype._measureChar = function measureCharWithCaptured(char, charStyle, prevChar, prevCharStyle) {
+      const captured = resolveCapturedGlyph(this, char, charStyle);
+      if (captured) {
+        const fontSize = Number(charStyle?.fontSize ?? this.fontSize) || 0;
+        const width = Math.max(0, captured.advance * fontSize);
+        return { width, kernedWidth: width };
+      }
+      if (prevChar && resolveCapturedGlyph(this, prevChar, prevCharStyle)) {
+        return origMeasureChar.call(this, char, charStyle, '', prevCharStyle);
+      }
+      return origMeasureChar.call(this, char, charStyle, prevChar, prevCharStyle);
+    };
+
+    prototype._renderChars = function renderCharsWithCaptured(method, ctx, line, left, top, lineIndex) {
+      const index = getCapturedGlyphLookup(this);
+      if (!index || this.charSpacing !== 0) {
+        return origRenderChars.call(this, method, ctx, line, left, top, lineIndex);
+      }
+      let hasCaptured = false;
+      for (let i = 0; i < line.length; i += 1) {
+        if (resolveCapturedGlyph(this, line[i], this.getCompleteStyleDeclaration(lineIndex, i))) {
+          hasCaptured = true;
+          break;
+        }
+      }
+      if (!hasCaptured) {
+        return origRenderChars.call(this, method, ctx, line, left, top, lineIndex);
+      }
+      this.charSpacing = Number.EPSILON;
+      try {
+        return origRenderChars.call(this, method, ctx, line, left, top, lineIndex);
+      } finally {
+        this.charSpacing = 0;
+      }
+    };
+
+    prototype._renderChar = function renderCharWithCaptured(method, ctx, lineIndex, charIndex, chars, left, top) {
+      const completeStyle = this.getCompleteStyleDeclaration(lineIndex, charIndex);
+      const captured = resolveCapturedGlyph(this, chars, completeStyle);
+      if (!captured || typeof Path2D !== 'function') {
+        return origRenderChar.call(this, method, ctx, lineIndex, charIndex, chars, left, top);
+      }
+      const styleDecl = this._getStyleDeclaration(lineIndex, charIndex) || {};
+      const shouldFill = method === 'fillText' && Boolean(completeStyle.fill);
+      const shouldStroke = method === 'strokeText' && Boolean(completeStyle.stroke && completeStyle.strokeWidth);
+      if (!shouldFill && !shouldStroke) return;
+      const fontSize = Number(completeStyle.fontSize ?? this.fontSize) || 0;
+      const scale = fontSize / (captured.unitsPerEm || 1000);
+      if (!(scale > 0)) return;
+      ctx.save();
+      if (styleDecl.textBackgroundColor) this._removeShadow(ctx);
+      let baselineTop = top;
+      if (styleDecl.deltaY) baselineTop += styleDecl.deltaY;
+      const path2d = new Path2D(captured.d);
+      if (shouldFill) {
+        const offset = this._setFillStyles(ctx, completeStyle);
+        ctx.save();
+        ctx.translate(left - offset.offsetX, baselineTop - offset.offsetY);
+        ctx.scale(scale, scale);
+        ctx.fill(path2d, 'nonzero');
+        ctx.restore();
+      }
+      if (shouldStroke) {
+        const offset = this._setStrokeStyles(ctx, completeStyle);
+        ctx.save();
+        ctx.translate(left - offset.offsetX, baselineTop - offset.offsetY);
+        ctx.scale(scale, scale);
+        ctx.lineWidth = (Number(completeStyle.strokeWidth) || 0) / scale;
+        ctx.stroke(path2d);
+        ctx.restore();
+      }
+      ctx.restore();
+    };
+
+    prototype._setSVGTextLineText = function setSVGTextLineTextWithCaptured(textSpans, lineIndex, left, top) {
+      const index = getCapturedGlyphLookup(this);
+      if (!index || this.charSpacing !== 0) {
+        return origSetSVGTextLineText.call(this, textSpans, lineIndex, left, top);
+      }
+      const line = this._textLines[lineIndex] || [];
+      let hasCaptured = false;
+      for (let i = 0; i < line.length; i += 1) {
+        if (resolveCapturedGlyph(this, line[i], this.getCompleteStyleDeclaration(lineIndex, i))) {
+          hasCaptured = true;
+          break;
+        }
+      }
+      if (!hasCaptured) {
+        return origSetSVGTextLineText.call(this, textSpans, lineIndex, left, top);
+      }
+      this.charSpacing = Number.EPSILON;
+      try {
+        return origSetSVGTextLineText.call(this, textSpans, lineIndex, left, top);
+      } finally {
+        this.charSpacing = 0;
+      }
+    };
+
+    prototype._createTextCharSpan = function createTextCharSpanWithCaptured(chars, styleDecl, left, top, charBox) {
+      const markup = origCreateTextCharSpan.call(this, chars, styleDecl, left, top, charBox);
+      if (!tagCapturedGlyphsInSvg) return markup;
+      const captured = resolveCapturedGlyph(this, chars, styleDecl);
+      if (!captured) return markup;
+      return markup.replace(
+        '<tspan ',
+        `<tspan data-captured-glyph-key="${escapeXmlAttr(captured.key)}" `,
+      );
+    };
+
+    prototype.capturedFallbackGlyphPatchInstalled = true;
   }
 
   function normalizeFormats(value) {

@@ -28,6 +28,7 @@ from backend.schemas import (
     OrderTemplateHistoryBatchDeleteRequest,
     OrderTemplateHistoryRecordRequest,
     OrderTemplateHistorySetFinalRequest,
+    OrderTemplateHistoryThumbnailBackfillRequest,
     OrderTemplateJsonUpdate,
     ParseOrderRequest,
 )
@@ -318,6 +319,25 @@ async def record_order_template_history(
     except ValueError as exc:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return api_success(result, message="订单历史版本已记录" if result.get("created") else "内容未变化，跳过重复记录")
+
+
+@router.post(
+    "/{order_id}/history/backfill-thumbnail",
+    summary="补全初始历史版本缩略图",
+    description="仅当存在相同内容指纹且缺少缩略图的历史记录时补全缩略图，不新增记录也不修改最终版。",
+)
+async def backfill_order_template_history_thumbnail(
+    payload: OrderTemplateHistoryThumbnailBackfillRequest,
+    order_id: int = Path(gt=0, description="本地订单 ID"),
+):
+    result = await run_in_threadpool(
+        order_repository.backfill_history_thumbnail,
+        order_id,
+        payload.order_number,
+        payload.template_json,
+        payload.thumbnail,
+    )
+    return api_success(result, message="缩略图处理完成")
 
 
 @router.post(

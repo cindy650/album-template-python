@@ -183,6 +183,14 @@ class OrderTemplateHistoryBatchDeleteRequest(BaseModel):
     history_ids: list[int] = Field(min_length=1, description="待删除的历史版本 ID 列表")
 
 
+class OrderTemplateHistoryThumbnailBackfillRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_number: str = Field(min_length=1, description="订单号")
+    template_json: dict[str, Any] = Field(description="当前画布模板 JSON")
+    thumbnail: str = Field(min_length=1, description="画布缩略图 DataURL")
+
+
 class OrderApplyFontLayoutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1295,4 +1303,44 @@ class TemplateSaveRequest(BaseModel):
         default=None,
         gt=0,
         description="可选的现有尺寸模板 ID；不传则新建尺寸模板",
+    )
+
+
+class ImageMapMissingGlyphCheckItem(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    font_family: str = Field(default="", alias="fontFamily", description="字体族名称")
+    font_url: str = Field(min_length=1, alias="fontUrl", description="字体文件 URL")
+    chars: str = Field(default="", description="需要检测的文本字符")
+
+
+class ImageMapMissingGlyphCheckRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    items: list[ImageMapMissingGlyphCheckItem] = Field(
+        default_factory=list,
+        max_length=128,
+        description="待检测缺字的字体与字符列表",
+    )
+
+
+class ImageMapTraceGlyphItem(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    key: str = Field(min_length=1, description="唯一字形键（fontFamily|weight|style|char）")
+    png_data_url: str = Field(min_length=1, alias="pngDataUrl", description="浏览器高分辨率截取的单字透明底 PNG DataURL")
+    origin_x: float = Field(alias="originX", description="字形左起笔在截图中的 X 像素坐标")
+    baseline_y: float = Field(alias="baselineY", description="字母基线在截图中的 Y 像素坐标")
+    capture_size: float = Field(gt=0, le=2048, alias="captureSize", description="截图时使用的字号（px）")
+    advance: float = Field(ge=0, description="浏览器 measureText 测得的归一化步进宽度（advancePx / captureSize）")
+    units_per_em: float = Field(default=1000.0, gt=0, alias="unitsPerEm", description="归一化矢量单位（默认 1000）")
+
+
+class ImageMapTraceGlyphsRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    items: list[ImageMapTraceGlyphItem] = Field(
+        default_factory=list,
+        max_length=128,
+        description="待提取矢量轮廓的缺字位图列表",
     )

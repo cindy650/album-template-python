@@ -425,6 +425,7 @@ def convert_svg_text_to_paths(
     browser: Any,
     primary_fonts: list[dict[str, Any]],
     fallback_fonts: list[dict[str, Any]],
+    captured_glyphs: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Convert all visible <text> elements in editable_svg into pure vector <path>s.
 
@@ -477,6 +478,81 @@ def convert_svg_text_to_paths(
 
         return sorted(enumerate(fallback_fonts), key=rank)
 
+    captured_map: dict[str, dict[str, Any]] = {}
+    for raw_key, entry in (captured_glyphs or {}).items():
+        if not isinstance(entry, dict) or not str(entry.get("d") or "").strip():
+            continue
+        parts = str(raw_key).split("|")
+        if len(parts) >= 4:
+            norm_k = (
+                f"{_normalize_family(parts[0])}|"
+                f"{_normalize_weight(parts[1])}|"
+                f"{_normalize_style(parts[2])}|"
+                f"{'|'.join(parts[3:])}"
+            )
+        else:
+            norm_k = str(raw_key)
+        captured_map[norm_k] = entry
+
+    def _resolve_captured_for_element(
+        el: ET.Element,
+        parent_text: ET.Element | None = None,
+    ) -> dict[str, Any] | None:
+        if not captured_map:
+            return None
+        explicit_key = el.attrib.get("data-captured-glyph-key")
+        if explicit_key:
+            parts = explicit_key.split("|")
+            if len(parts) >= 4:
+                norm_k = (
+                    f"{_normalize_family(parts[0])}|"
+                    f"{_normalize_weight(parts[1])}|"
+                    f"{_normalize_style(parts[2])}|"
+                    f"{'|'.join(parts[3:])}"
+                )
+                if norm_k in captured_map:
+                    return captured_map[norm_k]
+            if explicit_key in captured_map:
+                return captured_map[explicit_key]
+        text_val = el.text or ""
+        if len(text_val) == 1 and not text_val.isspace() and len(list(el)) == 0:
+            raw_fam = _element_style_value(el, "font-family") or (
+                _element_style_value(parent_text, "font-family") if parent_text is not None else ""
+            )
+            raw_w = _element_style_value(el, "font-weight") or (
+                _element_style_value(parent_text, "font-weight") if parent_text is not None else ""
+            )
+            raw_s = _element_style_value(el, "font-style") or (
+                _element_style_value(parent_text, "font-style") if parent_text is not None else ""
+            )
+            norm_k = f"{_normalize_family(raw_fam)}|{_normalize_weight(raw_w)}|{_normalize_style(raw_s)}|{text_val}"
+            return captured_map.get(norm_k)
+        return None
+
+    def _uncaptured_visible_chars(text_node: ET.Element) -> list[str]:
+        if _resolve_captured_for_element(text_node) is not None:
+            return []
+        chars_out: list[str] = []
+        if text_node.text:
+            for ch in text_node.text:
+                if not ch.isspace():
+                    chars_out.append(ch)
+        for sub in list(text_node):
+            if _local_name(sub.tag) == "tspan" and _resolve_captured_for_element(sub, text_node) is not None:
+                # Covered by operator's captured local-browser vector outline.
+                if sub.tail:
+                    for ch in sub.tail:
+                        if not ch.isspace():
+                            chars_out.append(ch)
+                continue
+            for ch in _visible_chars(sub):
+                chars_out.append(ch)
+            if sub.tail:
+                for ch in sub.tail:
+                    if not ch.isspace():
+                        chars_out.append(ch)
+        return chars_out
+
     # Step 1: Collect top-level layers that contain visible <text> & verify glyphs.
     text_layer_indices: list[int] = []
     used_fallback_indices: set[int] = set()
@@ -492,7 +568,7 @@ def convert_svg_text_to_paths(
         for node in child.iter():
             if _local_name(node.tag) != "text":
                 continue
-            chars = _visible_chars(node)
+            chars = _uncaptured_visible_chars(node)
             if not chars:
                 continue
             raw_family = _element_style_value(node, "font-family")
@@ -618,6 +694,104 @@ def convert_svg_text_to_paths(
             f'font-display: block; src: url("data:{mime};base64,{b64}"); }}'
         )
 
+    def _build_captured_path_element(
+        source_el: ET.Element,
+        parent_text: ET.Element,
+        entry: dict[str, Any],
+    ) -> ET.Element:
+        text_transform = str(parent_text.attrib.get("transform") or "").strip()
+        x_val = float(source_el.attrib.get("x") or parent_text.attrib.get("x") or 0.0)
+        y_val = float(source_el.attrib.get("y") or parent_text.attrib.get("y") or 0.0)
+        dy_val = float(source_el.attrib.get("dy") or 0.0)
+        rot_raw = str(source_el.attrib.get("rotate") or parent_text.attrib.get("rotate") or "").strip()
+        fs_raw = (
+            _element_style_value(source_el, "font-size")
+            or _element_style_value(parent_text, "font-size")
+            or "16"
+        )
+        fs_nums = _NUMBER_RE.findall(fs_raw)
+        font_size = float(fs_nums[0]) if fs_nums else 16.0
+        units_per_em = float(entry.get("unitsPerEm") or 1000.0) or 1000.0
+        scale = font_size / units_per_em
+        transforms: list[str] = []
+        if text_transform:
+            transforms.append(text_transform)
+        transforms.append(f"translate({_format_num(x_val)},{_format_num(y_val + dy_val)})")
+        if rot_raw:
+            rot_nums = _NUMBER_RE.findall(rot_raw)
+            if rot_nums:
+                transforms.append(f"rotate({_format_num(float(rot_nums[0]))})")
+        transforms.append(f"scale({_format_num(scale)})")
+
+        style_map: dict[str, str] = {}
+        fill_val = (
+            _element_style_value(source_el, "fill")
+            or _element_style_value(parent_text, "fill")
+            or "#000000"
+        )
+        style_map["fill"] = fill_val
+        style_map["fill-rule"] = "nonzero"
+        for prop in (
+            "fill-opacity",
+            "stroke",
+            "stroke-opacity",
+            "stroke-linecap",
+            "stroke-linejoin",
+            "stroke-miterlimit",
+            "opacity",
+        ):
+            val = _element_style_value(source_el, prop) or _element_style_value(parent_text, prop)
+            if val:
+                style_map[prop] = val
+        sw_raw = _element_style_value(source_el, "stroke-width") or _element_style_value(parent_text, "stroke-width")
+        if sw_raw and style_map.get("stroke") not in {None, "", "none"}:
+            sw_nums = _NUMBER_RE.findall(sw_raw)
+            if sw_nums and scale > 0:
+                style_map["stroke-width"] = _format_num(float(sw_nums[0]) / scale)
+
+        return ET.Element(
+            f"{{{SVG_NS}}}path",
+            {
+                "d": str(entry["d"]),
+                "transform": " ".join(transforms),
+                "style": _serialize_style_map(style_map),
+            },
+        )
+
+    def _splice_captured_glyph_paths(container: ET.Element) -> None:
+        if not captured_map:
+            return
+        parent_map = {child: parent for parent in container.iter() for child in parent}
+        for tnode in [el for el in list(container.iter()) if _local_name(el.tag) == "text"]:
+            parent = parent_map.get(tnode)
+            if parent is None:
+                continue
+            direct_entry = _resolve_captured_for_element(tnode)
+            if direct_entry is not None:
+                path_el = _build_captured_path_element(tnode, tnode, direct_entry)
+                siblings = list(parent)
+                insert_pos = siblings.index(tnode)
+                parent.remove(tnode)
+                parent.insert(insert_pos, path_el)
+                continue
+            captured_paths: list[ET.Element] = []
+            for sub in list(tnode):
+                if _local_name(sub.tag) != "tspan":
+                    continue
+                entry = _resolve_captured_for_element(sub, tnode)
+                if entry is None:
+                    continue
+                captured_paths.append(_build_captured_path_element(sub, tnode, entry))
+                tnode.remove(sub)
+
+            if captured_paths:
+                siblings = list(parent)
+                insert_pos = siblings.index(tnode) + 1
+                for offset, path_el in enumerate(captured_paths):
+                    parent.insert(insert_pos + offset, path_el)
+                if not _visible_chars(tnode):
+                    parent.remove(tnode)
+
     # Build one multi-page HTML document: 1 PDF page per text-bearing layer
     page_divs: list[str] = []
     fb_aliases_all = [fallback_family_names[i] for i in sorted(fallback_family_names)]
@@ -625,7 +799,19 @@ def convert_svg_text_to_paths(
         clone = deepcopy(layer_el)
         if _local_name(clone.tag) == "g":
             _strip_non_text_leaves(clone)
-        for tnode in clone.iter():
+        layer_svg = ET.Element(
+            f"{{{SVG_NS}}}svg",
+            {
+                "width": _format_num(width),
+                "height": _format_num(height),
+                "viewBox": f"0 0 {_format_num(width)} {_format_num(height)}",
+            },
+        )
+        layer_svg.append(clone)
+        # Splice operator-captured glyph <path>s BEFORE rewriting font-family to
+        # internal __VectorPrimary_N aliases so canonical family keys match!
+        _splice_captured_glyph_paths(layer_svg)
+        for tnode in layer_svg.iter():
             if _local_name(tnode.tag) != "text":
                 continue
             raw_fam = _element_style_value(tnode, "font-family")
@@ -652,15 +838,6 @@ def convert_svg_text_to_paths(
                 if "font-family" in smap:
                     smap["font-family"] = new_ff
                     tnode.set("style", _serialize_style_map(smap))
-        layer_svg = ET.Element(
-            f"{{{SVG_NS}}}svg",
-            {
-                "width": _format_num(width),
-                "height": _format_num(height),
-                "viewBox": f"0 0 {_format_num(width)} {_format_num(height)}",
-            },
-        )
-        layer_svg.append(clone)
         page_divs.append(f'<div class="layer-page">{ET.tostring(layer_svg, encoding="unicode")}</div>')
 
     w_str = _format_num(width)

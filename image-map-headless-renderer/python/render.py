@@ -271,6 +271,7 @@ class ImageMapRendererSession:
                 browser=self._browser,
                 primary_fonts=_extract_embedded_font_buffers(document),
                 fallback_fonts=list(_fallback_font_buffers()),
+                captured_glyphs=_extract_captured_fallback_glyphs(document),
             )
         if not want_svg:
             svg_content = ""
@@ -836,6 +837,57 @@ def _extract_embedded_font_buffers(document: Any) -> list[dict[str, Any]]:
 
     visit(document)
     return list(entries.values())
+
+
+def _extract_captured_fallback_glyphs(document: Any) -> dict[str, dict[str, Any]]:
+    """Collect operator-captured missing-glyph vector outlines from serialized layers."""
+    captured: dict[str, dict[str, Any]] = {}
+
+    def visit(value: Any) -> None:
+        if isinstance(value, list):
+            for item in value:
+                visit(item)
+            return
+        if not isinstance(value, dict):
+            return
+        raw_map = value.get("capturedFallbackGlyphs")
+        if isinstance(raw_map, dict):
+            for key, entry in raw_map.items():
+                if not isinstance(key, str) or not isinstance(entry, dict):
+                    continue
+                path_d = str(entry.get("d") or "").strip()
+                if not path_d:
+                    continue
+                parts = key.split("|")
+                if len(parts) >= 4:
+                    fam = parts[0].split(",", 1)[0].strip().strip("'\"").strip().casefold()
+                    raw_w = parts[1].strip().lower()
+                    if not raw_w or raw_w in {"normal", "400"}:
+                        w = "normal"
+                    elif raw_w in {"bold", "bolder"}:
+                        w = "bold"
+                    else:
+                        try:
+                            w = "bold" if float(raw_w) >= 600 else "normal"
+                        except ValueError:
+                            w = raw_w
+                    raw_s = parts[2].strip().lower()
+                    s = "italic" if raw_s in {"italic", "oblique"} else "normal"
+                    ch = "|".join(parts[3:])
+                    norm_key = f"{fam}|{w}|{s}|{ch}"
+                else:
+                    norm_key = key
+                captured[norm_key] = {
+                    "d": path_d,
+                    "advance": float(entry.get("advance") or 0.0),
+                    "unitsPerEm": float(entry.get("unitsPerEm") or 1000.0),
+                }
+        for child in value.values():
+            if isinstance(child, (dict, list)):
+                visit(child)
+
+    visit(document)
+    return captured
 
 
 @lru_cache(maxsize=1)
